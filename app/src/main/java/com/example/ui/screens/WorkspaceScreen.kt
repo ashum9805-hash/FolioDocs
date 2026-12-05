@@ -2,14 +2,17 @@ package com.example.ui.screens
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -19,15 +22,19 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,6 +43,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -59,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,7 +78,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.DocumentPayload
 import com.example.model.FolioDocument
 import com.example.ui.components.FormatBadgePill
+import com.example.ui.components.formatTimestamp
 import com.example.viewmodel.AutoSaveState
+import com.example.viewmodel.SyncConflictState
 import com.example.viewmodel.WorkspaceEvent
 import com.example.viewmodel.WorkspaceViewModel
 
@@ -80,7 +91,8 @@ fun WorkspaceScreen(
     isSignedIn: Boolean,
     onRequireSignIn: (String) -> Unit,
     onNavigateBack: () -> Unit,
-    onExportRequested: (FolioDocument) -> Unit
+    onExportRequested: (FolioDocument) -> Unit,
+    isSplitPane: Boolean = false
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -137,15 +149,15 @@ fun WorkspaceScreen(
                         modifier = Modifier.testTag("workspace_back_button")
                     ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = "Back to dashboard"
+                            imageVector = if (isSplitPane) Icons.Outlined.Close else Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = if (isSplitPane) "Close document pane" else "Back to dashboard"
                         )
                     }
                 },
                 title = {
                     Column(
                         modifier = Modifier
-                            .clickable {
+                            .clickable(enabled = !uiState.isRemoteTrashed) {
                                 if (!isSignedIn) {
                                     onRequireSignIn("Sign in with Google to rename and organize documents.")
                                 } else {
@@ -171,6 +183,7 @@ fun WorkspaceScreen(
                         Text(
                             text = when {
                                 !isSignedIn -> "${uiState.folderName} • Read-only preview"
+                                uiState.isRemoteTrashed -> "${uiState.folderName} • Moved to Trash"
                                 uiState.isHydratingCloud -> "${uiState.folderName} • Syncing cloud chunks…"
                                 uiState.isSaving -> "${uiState.folderName} • Saving…"
                                 uiState.hasUnsavedChanges -> "${uiState.folderName} • Unsaved edits"
@@ -178,10 +191,10 @@ fun WorkspaceScreen(
                                 else -> "${uiState.folderName} • Tap title to rename"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (uiState.hasUnsavedChanges) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                            color = when {
+                                uiState.isRemoteTrashed -> MaterialTheme.colorScheme.error
+                                uiState.hasUnsavedChanges -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             }
                         )
                     }
@@ -209,7 +222,11 @@ fun WorkspaceScreen(
                                 viewModel.saveChanges()
                             }
                         },
-                        enabled = !uiState.isHydratingCloud && !uiState.isSaving && (uiState.hasUnsavedChanges || !isSignedIn),
+                        enabled = !uiState.isHydratingCloud &&
+                            !uiState.isSaving &&
+                            !uiState.isRemoteTrashed &&
+                            uiState.syncConflict == null &&
+                            (uiState.hasUnsavedChanges || !isSignedIn),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .padding(end = 8.dp)
@@ -263,12 +280,55 @@ fun WorkspaceScreen(
                             viewModel.setEditMode(true)
                         }
                     },
-                    enabled = !uiState.isHydratingCloud,
+                    enabled = !uiState.isHydratingCloud && !uiState.isRemoteTrashed && uiState.syncConflict == null,
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     icon = { Icon(Icons.Outlined.Edit, null, Modifier.size(16.dp)) },
                     modifier = Modifier.testTag("mode_edit_button")
                 ) {
                     Text("Edit")
+                }
+            }
+
+            if (uiState.isRemoteTrashed) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .testTag("remote_trashed_banner")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "This document was moved to Trash on another device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = viewModel::restoreRemoteTrashed,
+                            modifier = Modifier.testTag("workspace_restore_trashed_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.RestoreFromTrash,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Restore")
+                        }
+                    }
                 }
             }
 
@@ -488,6 +548,133 @@ fun WorkspaceScreen(
             }
         )
     }
+
+    uiState.syncConflict?.let { conflict ->
+        SyncConflictDialog(
+            conflict = conflict,
+            isSaving = uiState.isSaving,
+            onKeepLocal = viewModel::resolveConflictKeepLocal,
+            onUseCloud = viewModel::resolveConflictUseCloud,
+            onKeepBoth = viewModel::resolveConflictKeepBoth
+        )
+    }
+}
+
+@Composable
+private fun SyncConflictDialog(
+    conflict: SyncConflictState,
+    isSaving: Boolean,
+    onKeepLocal: () -> Unit,
+    onUseCloud: () -> Unit,
+    onKeepBoth: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = {},
+        icon = {
+            Icon(
+                imageVector = Icons.Outlined.WarningAmber,
+                contentDescription = "Sync conflict",
+                tint = MaterialTheme.colorScheme.error
+            )
+        },
+        title = { Text("Cloud Sync Conflict") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "This document changed in the cloud while you had unsaved local edits. Choose which version to keep:",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Your Local Edits",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "${conflict.localSnapshot.title} • ${conflict.localSnapshot.folderName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Cloud Version (${formatTimestamp(conflict.remoteDocument.updatedAt)})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${conflict.remoteDocument.title} • ${conflict.remoteDocument.folderName}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (conflict.remoteSummary.isNotBlank()) {
+                            Text(
+                                text = conflict.remoteSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onKeepLocal,
+                        enabled = !isSaving,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("conflict_keep_local_button")
+                    ) {
+                        Text("Keep Mine (Overwrite Cloud)")
+                    }
+                    OutlinedButton(
+                        onClick = onUseCloud,
+                        enabled = !isSaving,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("conflict_use_cloud_button")
+                    ) {
+                        Text("Use Cloud (Discard Mine)")
+                    }
+                    OutlinedButton(
+                        onClick = onKeepBoth,
+                        enabled = !isSaving,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("conflict_keep_both_button")
+                    ) {
+                        Text("Keep Both (Save Copy)")
+                    }
+                }
+            }
+        },
+        confirmButton = {}
+    )
 }
 
 @Composable

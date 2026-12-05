@@ -36,7 +36,8 @@ service cloud.firestore {
               data.offlineAvailable is bool &&
               (!('sourceUriString' in data) || (data.sourceUriString is string && data.sourceUriString.size() <= 1000)) &&
               (!('payloadChunkCount' in data) || (data.payloadChunkCount is int && data.payloadChunkCount >= 0 && data.payloadChunkCount <= 50)) &&
-              (!('binaryChunkCount' in data) || (data.binaryChunkCount is int && data.binaryChunkCount >= 0 && data.binaryChunkCount <= 50));
+              (!('binaryChunkCount' in data) || (data.binaryChunkCount is int && data.binaryChunkCount >= 0 && data.binaryChunkCount <= 50)) &&
+              (!('trashedAt' in data) || data.trashedAt == null || (data.trashedAt is timestamp && data.trashedAt <= request.time));
     }
 
     function isValidChunk(data, uid, docId) {
@@ -75,7 +76,7 @@ service cloud.firestore {
                          'userId', 'title', 'fileType', 'extension', 'folderName',
                          'summary', 'contentJson', 'sizeBytes', 'pageCount',
                          'pinned', 'offlineAvailable', 'sourceUriString',
-                         'payloadChunkCount', 'binaryChunkCount', 'createdAt', 'updatedAt'
+                         'payloadChunkCount', 'binaryChunkCount', 'trashedAt', 'createdAt', 'updatedAt'
                        ]) &&
                        incoming().createdAt is timestamp &&
                        incoming().createdAt <= request.time &&
@@ -98,10 +99,10 @@ service cloud.firestore {
                            'title', 'fileType', 'extension', 'folderName', 'summary',
                            'contentJson', 'sizeBytes', 'pageCount', 'pinned',
                            'offlineAvailable', 'sourceUriString',
-                           'payloadChunkCount', 'binaryChunkCount', 'updatedAt'
+                           'payloadChunkCount', 'binaryChunkCount', 'trashedAt', 'updatedAt'
                          ]) ||
                          incoming().diff(existing()).affectedKeys().hasOnly([
-                           'pinned', 'folderName', 'offlineAvailable', 'updatedAt'
+                           'pinned', 'folderName', 'offlineAvailable', 'trashedAt', 'updatedAt'
                          ])
                        );
 

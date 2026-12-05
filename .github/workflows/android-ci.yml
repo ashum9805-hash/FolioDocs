@@ -9,12 +9,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     name: Test & Build APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
 
     steps:
       - name: Checkout repository
@@ -26,16 +31,17 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK (API 36)
+      - name: Setup Android SDK (API 36.1)
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 platforms;android-36.1 build-tools;36.0.0'
 
-      - name: Accept Android SDK licenses & install API 36
+      - name: Verify Android SDK licenses & API 36.1
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+          (yes || true) | sdkmanager --licenses >/dev/null
+          if [ ! -d "${ANDROID_HOME}/platforms/android-36.1" ]; then
+            sdkmanager "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0"
+          fi
 
       - name: Prepare Gradle wrapper & debug keystore
         run: |
@@ -44,26 +50,42 @@ jobs:
             base64 -d debug.keystore.base64 > debug.keystore
           fi
 
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Verify Firebase configuration
         run: |
-          python3 -c '
-          import json, re, xml.etree.ElementTree as ET
-          gradle = open("app/build.gradle.kts").read()
-          app_id = re.search(r"applicationId\s*=\s*\"([^\"]+)\"", gradle).group(1)
-          gs = json.load(open("app/google-services.json"))
-          pkgs = [c["client_info"]["android_client_info"]["package_name"] for c in gs["client"]]
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
+              gradle = f.read()
+          match = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle)
+          assert match, "applicationId not found in app/build.gradle.kts"
+          app_id = match.group(1)
+
+          assert os.path.isfile("app/google-services.json"), "app/google-services.json is missing"
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              gs = json.load(f)
+          pkgs = [c["client_info"]["android_client_info"]["package_name"] for c in gs.get("client", [])]
           assert app_id in pkgs, f"applicationId {app_id} missing in app/google-services.json: {pkgs}"
-          tree = ET.parse("app/src/main/res/values/firebase_applet_config.xml")
-          db_ids = [el.text for el in tree.findall(".//string[@name=\"firestore_database_id\"]")]
+
+          config_xml = "app/src/main/res/values/firebase_applet_config.xml"
+          assert os.path.isfile(config_xml), f"{config_xml} is missing"
+          tree = ET.parse(config_xml)
+          db_ids = [el.text for el in tree.findall('.//string[@name="firestore_database_id"]') if el.text]
           assert db_ids and db_ids[0].strip(), "firestore_database_id missing in firebase_applet_config.xml"
-          print(f"Verified Firebase config for {app_id} (db={db_ids[0]})")
-          '
+          print(f"Verified Firebase config for {app_id} (db={db_ids[0].strip()})")
+          PY
 
       - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --no-daemon
+        run: ./gradlew testDebugUnitTest --stacktrace
 
       - name: Run Android Lint
-        run: ./gradlew lintDebug --no-daemon
+        run: ./gradlew lintDebug --stacktrace
 
       - name: Upload Lint report (on failure)
         if: failure()
@@ -73,36 +95,25 @@ jobs:
           path: |
             app/build/reports/lint-results-debug.html
             app/build/reports/lint-results-debug.xml
+          if-no-files-found: ignore
           retention-days: 14
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon
+        run: ./gradlew assembleDebug --stacktrace
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: FolioDocs-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           retention-days: 30
 
       # Optional: Add GitHub Secrets RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD
       # (with keyAlias "upload") to also produce signed Release APK & AAB artifacts.
-      - name: Check release signing configuration
-        id: signing
-        env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-        shell: bash
-        run: |
-          if [[ -n "$RELEASE_KEYSTORE_BASE64" ]]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build Signed Release APK & AAB (if keystore secrets configured)
-        if: steps.signing.outputs.configured == 'true'
+        if: env.RELEASE_KEYSTORE_BASE64 != ''
         env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
@@ -113,16 +124,17 @@ jobs:
           fi
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          ./gradlew assembleRelease bundleRelease --no-daemon
+          ./gradlew assembleRelease bundleRelease --stacktrace
 
       - name: Upload Signed Release artifacts
-        if: success() && steps.signing.outputs.configured == 'true'
+        if: success() && env.RELEASE_KEYSTORE_BASE64 != ''
         uses: actions/upload-artifact@v4
         with:
           name: FolioDocs-release-artifacts
           path: |
             app/build/outputs/apk/release/*.apk
             app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error
           retention-days: 30
 
       - name: Publish GitHub Release on version tag
@@ -139,6 +151,9 @@ jobs:
   firestore-rules-test:
     name: Firestore Security Rules Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -147,7 +162,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Set up JDK 21 (for Firestore Emulator)
         uses: actions/setup-java@v4
@@ -157,12 +172,11 @@ jobs:
 
       - name: Install Firebase CLI and rules test dependencies
         run: |
-          npm install --prefix /tmp/firestore-test --no-save firebase-tools @firebase/rules-unit-testing
+          npm install --prefix /tmp/firestore-test --no-save --no-audit --no-fund firebase-tools @firebase/rules-unit-testing
 
       - name: Run Firestore emulator security-rule tests
         env:
           NODE_PATH: /tmp/firestore-test/node_modules
           GCP_PROJECT: demo-no-project
-          FIRESTORE_EMULATOR_HOST: 127.0.0.1:8085
         run: |
           /tmp/firestore-test/node_modules/.bin/firebase emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"

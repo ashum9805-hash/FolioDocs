@@ -93,6 +93,7 @@ private fun sampleDashboardData(
     )
     return DashboardData(
         allItems = items,
+        trashedItems = emptyList(),
         filteredItems = if (emptyFiltered) emptyList() else items,
         folders = listOf("All Folders", "Architecture", "Decks", "Empty Archive", "Notes", "Reports"),
         summary = DashboardSummary(
@@ -143,6 +144,9 @@ private fun PreviewDashboardHost(
             onExportDocument = {},
             onShareDocument = {},
             onDeleteDocument = {},
+            onRestoreDocument = {},
+            onPermanentlyDeleteDocument = {},
+            onEmptyTrash = {},
             onRequestSignIn = {},
             onSignOut = {}
         )

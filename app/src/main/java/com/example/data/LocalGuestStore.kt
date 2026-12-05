@@ -79,6 +79,32 @@ class LocalGuestStore(
         saveToDisk(updated)
     }
 
+    suspend fun moveToTrash(docId: String) = withContext(Dispatchers.IO) {
+        val now = Timestamp.now()
+        val updated = _docs.value.map {
+            if (it.id == docId) it.copy(trashedAt = now, pinned = false, updatedAt = now) else it
+        }
+        _docs.value = updated
+        saveToDisk(updated)
+    }
+
+    suspend fun restoreFromTrash(docId: String) = withContext(Dispatchers.IO) {
+        val now = Timestamp.now()
+        val updated = _docs.value.map {
+            if (it.id == docId) it.copy(trashedAt = null, updatedAt = now) else it
+        }
+        _docs.value = updated
+        saveToDisk(updated)
+    }
+
+    suspend fun emptyTrash() = withContext(Dispatchers.IO) {
+        val toDelete = _docs.value.filter { it.inTrash() }
+        toDelete.forEach { fileVault.deleteLocalFile(it.id, it.resolvedType()) }
+        val updated = _docs.value.filterNot { it.inTrash() }
+        _docs.value = updated
+        saveToDisk(updated)
+    }
+
     suspend fun togglePinned(docId: String) = withContext(Dispatchers.IO) {
         val updated = _docs.value.map {
             if (it.id == docId) it.copy(pinned = !it.pinned) else it
@@ -105,6 +131,8 @@ class LocalGuestStore(
                     val obj = arr.optJSONObject(i) ?: continue
                     val tsSeconds = obj.optLong("updatedAtSec", System.currentTimeMillis() / 1000L)
                     val ts = Timestamp(tsSeconds, 0)
+                    val trashedAtSec = obj.optLong("trashedAtSec", -1L)
+                    val trashedTs = if (trashedAtSec > 0L) Timestamp(trashedAtSec, 0) else null
                     add(
                         FolioDocument(
                             id = obj.optString("id"),
@@ -120,6 +148,7 @@ class LocalGuestStore(
                             pinned = obj.optBoolean("pinned", false),
                             offlineAvailable = true,
                             sourceUriString = obj.optString("sourceUriString").takeIf { it.isNotBlank() },
+                            trashedAt = trashedTs,
                             createdAt = ts,
                             updatedAt = ts
                         )
@@ -149,6 +178,9 @@ class LocalGuestStore(
                         put("pinned", doc.pinned)
                         put("sourceUriString", doc.sourceUriString.orEmpty())
                         put("updatedAtSec", doc.updatedAt?.seconds ?: (System.currentTimeMillis() / 1000L))
+                        if (doc.trashedAt != null) {
+                            put("trashedAtSec", doc.trashedAt.seconds)
+                        }
                     }
                 )
             }

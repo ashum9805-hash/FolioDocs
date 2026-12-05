@@ -12,6 +12,7 @@ import com.example.model.DocumentPayload
 import com.example.model.FolioDocument
 import com.example.model.SyncStatus
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -69,6 +70,22 @@ class DocumentRepository(
         val binaryChunkCount: Int
     )
 
+    data class RemoteDocumentUpdate(
+        val document: FolioDocument,
+        val hasPendingWrites: Boolean,
+        val isFromCache: Boolean
+    )
+
+    class SyncConflictException(
+        val remoteDocument: FolioDocument
+    ) : Exception("Document was modified on another device.")
+
+    fun currentUserIdOrNull(): String? = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+
+    private fun Timestamp.isNewerThan(other: Timestamp): Boolean {
+        return seconds > other.seconds || (seconds == other.seconds && nanoseconds > other.nanoseconds)
+    }
+
     private fun requireUserId(): String {
         return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
@@ -112,6 +129,42 @@ class DocumentRepository(
                         val exceptionToLog = firestoreError ?: (error as? Exception)
                         if (exceptionToLog != null && auth.currentUser?.uid == userId) {
                             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                        }
+                        throw error
+                    }
+            )
+        }
+    }
+
+    fun observeDocumentUpdates(userId: String, docId: String): Flow<RemoteDocumentUpdate?> {
+        if (userId.isBlank() || docId.isBlank()) return flowOf(null)
+        val path = "users/$userId/documents/$docId"
+        return flow {
+            emitAll(
+                db.collection("users")
+                    .document(userId)
+                    .collection("documents")
+                    .document(docId)
+                    .snapshots(MetadataChanges.INCLUDE)
+                    .map { docSnap ->
+                        val model = docSnap.toObject(
+                            FolioDocument::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        ) ?: return@map null
+                        RemoteDocumentUpdate(
+                            document = model,
+                            hasPendingWrites = docSnap.metadata.hasPendingWrites(),
+                            isFromCache = docSnap.metadata.isFromCache()
+                        )
+                    }
+                    .catch { error ->
+                        val firestoreError = generateSequence(error) { it.cause }
+                            .filterIsInstance<FirebaseFirestoreException>()
+                            .firstOrNull()
+                        if (firestoreError == null && error is CancellationException) throw error
+                        val exceptionToLog = firestoreError ?: (error as? Exception)
+                        if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                            handleFirestoreError(exceptionToLog, OperationType.GET, path)
                         }
                         throw error
                     }
@@ -236,13 +289,29 @@ class DocumentRepository(
         fileType: DocFileType,
         folderName: String
     ): Result<FolioDocument> {
+        val cleanTitle = title.trim().take(160).ifBlank { "Untitled ${fileType.label}" }
+        val payload = DocumentContentSerializer.createStarterPayload(fileType, cleanTitle)
+        return createDocumentWithPayload(
+            title = cleanTitle,
+            fileType = fileType,
+            folderName = folderName,
+            payload = payload
+        )
+    }
+
+    suspend fun createDocumentWithPayload(
+        title: String,
+        fileType: DocFileType,
+        folderName: String,
+        payload: DocumentPayload,
+        sourceUriString: String? = null
+    ): Result<FolioDocument> {
         val docId = "doc_" + UUID.randomUUID().toString().replace("-", "").take(16)
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
             val cleanTitle = title.trim().take(160).ifBlank { "Untitled ${fileType.label}" }
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
-            val payload = DocumentContentSerializer.createStarterPayload(fileType, cleanTitle)
             val fullContentJson = DocumentContentSerializer.serialize(payload)
             val summary = DocumentContentSerializer.computeSummary(payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(payload).coerceIn(1L, 500L)
@@ -270,7 +339,7 @@ class DocumentRepository(
                 pageCount = pageCount,
                 pinned = false,
                 offlineAvailable = true,
-                sourceUriString = null,
+                sourceUriString = sourceUriString?.take(1000),
                 payloadChunkCount = cloudState.payloadChunkCount,
                 binaryChunkCount = cloudState.binaryChunkCount
             )
@@ -392,7 +461,9 @@ class DocumentRepository(
         fileType: DocFileType,
         payload: DocumentPayload,
         pinned: Boolean = false,
-        sourceUriString: String? = null
+        sourceUriString: String? = null,
+        expectedBaseUpdatedAt: Timestamp? = null,
+        forceOverwrite: Boolean = false
     ): Result<FolioDocument?> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
@@ -401,21 +472,45 @@ class DocumentRepository(
             val cleanTitle = title.trim().take(160).ifBlank { "Untitled Document" }
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
 
-            val localFile = fileVault.writeLocalDocument(docId, fileType, payload).getOrThrow()
             val fullContentJson = DocumentContentSerializer.serialize(payload)
             val summary = DocumentContentSerializer.computeSummary(payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(payload).coerceIn(1L, 500L)
-            val sizeBytes = localFile.length().coerceIn(0L, 50_000_000L)
 
             val docRef = db.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
 
             val existingSnap = if (networkMonitor.isCurrentlyOnline()) {
-                withTimeoutOrNull(1500L) { docRef.get().await() }
+                withTimeoutOrNull(2000L) { docRef.get().await() }
             } else {
                 withTimeoutOrNull(1000L) { docRef.get(Source.CACHE).await() }
             }
+
+            if (networkMonitor.isCurrentlyOnline() &&
+                !forceOverwrite &&
+                expectedBaseUpdatedAt != null &&
+                existingSnap != null &&
+                existingSnap.exists() &&
+                !existingSnap.metadata.hasPendingWrites()
+            ) {
+                val serverDoc = existingSnap.toObject(
+                    FolioDocument::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                val serverTs = serverDoc?.updatedAt
+                if (serverDoc != null && serverTs != null && serverTs.isNewerThan(expectedBaseUpdatedAt)) {
+                    val hydratedRemote = hydrateDocumentForWorkspace(serverDoc).getOrElse { serverDoc }
+                    if (hydratedRemote.title != cleanTitle ||
+                        hydratedRemote.folderName != cleanFolder ||
+                        hydratedRemote.contentJson != fullContentJson
+                    ) {
+                        return Result.failure(SyncConflictException(hydratedRemote))
+                    }
+                }
+            }
+
+            val localFile = fileVault.writeLocalDocument(docId, fileType, payload).getOrThrow()
+            val sizeBytes = localFile.length().coerceIn(0L, 50_000_000L)
 
             val prevPayloadChunks = (existingSnap?.getLong("payloadChunkCount") ?: 0L).toInt()
             val prevBinaryChunks = (existingSnap?.getLong("binaryChunkCount") ?: 0L).toInt()
@@ -475,7 +570,18 @@ class DocumentRepository(
                     withTimeoutOrNull(2500L) { task.await() }
                 }
             }
-            Result.success(null)
+
+            val refreshedDoc = if (networkMonitor.isCurrentlyOnline()) {
+                withTimeoutOrNull(1500L) { docRef.get().await() }
+                    ?.toObject(
+                        FolioDocument::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    ?.copy(contentJson = fullContentJson)
+            } else {
+                null
+            }
+            Result.success(refreshedDoc)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -541,6 +647,74 @@ class DocumentRepository(
             handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
+    }
+
+    suspend fun softDeleteDocument(docId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        return try {
+            val uid = requireUserId()
+            require(docId.isNotBlank()) { "Document ID cannot be blank" }
+            val docRef = db.collection("users").document(uid)
+                .collection("documents").document(docId)
+            docPath = docRef.path
+            val task = docRef.update(
+                mapOf(
+                    "trashedAt" to FieldValue.serverTimestamp(),
+                    "pinned" to false,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            task.addOnFailureListener { err ->
+                handleFirestoreError(err, OperationType.UPDATE, docPath)
+            }
+            if (networkMonitor.isCurrentlyOnline()) {
+                withTimeoutOrNull(2000L) { task.await() }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun restoreDocument(docId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        return try {
+            val uid = requireUserId()
+            require(docId.isNotBlank()) { "Document ID cannot be blank" }
+            val docRef = db.collection("users").document(uid)
+                .collection("documents").document(docId)
+            docPath = docRef.path
+            val task = docRef.update(
+                mapOf(
+                    "trashedAt" to null,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            task.addOnFailureListener { err ->
+                handleFirestoreError(err, OperationType.UPDATE, docPath)
+            }
+            if (networkMonitor.isCurrentlyOnline()) {
+                withTimeoutOrNull(2000L) { task.await() }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun emptyTrash(trashedItems: List<DocumentListItem>): Result<Unit> {
+        var firstError: Throwable? = null
+        trashedItems.forEach { item ->
+            deleteDocument(item.document.id, item.document.resolvedType())
+                .onFailure { err -> if (firstError == null) firstError = err }
+        }
+        return firstError?.let { Result.failure(it) } ?: Result.success(Unit)
     }
 
     suspend fun deleteDocument(docId: String, fileType: DocFileType): Result<Unit> {

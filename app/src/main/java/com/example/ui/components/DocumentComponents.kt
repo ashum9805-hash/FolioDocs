@@ -29,9 +29,11 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.AlertDialog
@@ -191,9 +193,13 @@ fun DocumentGridCard(
     onShare: () -> Unit,
     onMoveFolder: () -> Unit,
     onDelete: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSelected: Boolean = false,
+    onRestore: () -> Unit = {},
+    onDeleteForever: () -> Unit = {}
 ) {
     val doc = item.document
+    val isTrashed = doc.inTrash()
     val type = doc.resolvedType()
     val accent = formatAccentColor(type)
     var menuExpanded by remember { mutableStateOf(false) }
@@ -205,8 +211,17 @@ fun DocumentGridCard(
             .clickable(onClick = onOpen)
             .testTag("doc_card_${doc.id}"),
         shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Subtle top format accent bar
@@ -227,16 +242,30 @@ fun DocumentGridCard(
                 ) {
                     FormatBadgePill(type)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(
-                            onClick = onTogglePin,
-                            modifier = Modifier.minimumInteractiveComponentSize().size(36.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (doc.pinned) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                                contentDescription = if (doc.pinned) "Unpin document" else "Pin document",
-                                tint = if (doc.pinned) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
+                        if (isTrashed) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.errorContainer
+                            ) {
+                                Text(
+                                    text = "In Trash",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        } else {
+                            IconButton(
+                                onClick = onTogglePin,
+                                modifier = Modifier.minimumInteractiveComponentSize().size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (doc.pinned) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                                    contentDescription = if (doc.pinned) "Unpin document" else "Pin document",
+                                    tint = if (doc.pinned) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                         Box {
                             IconButton(
@@ -252,11 +281,14 @@ fun DocumentGridCard(
                             }
                             DocumentActionsMenu(
                                 expanded = menuExpanded,
+                                isTrashed = isTrashed,
                                 onDismiss = { menuExpanded = false },
                                 onExport = onExport,
                                 onShare = onShare,
                                 onMoveFolder = onMoveFolder,
-                                onDelete = onDelete
+                                onDelete = onDelete,
+                                onRestore = onRestore,
+                                onDeleteForever = onDeleteForever
                             )
                         }
                     }
@@ -329,9 +361,13 @@ fun DocumentListRow(
     onShare: () -> Unit,
     onMoveFolder: () -> Unit,
     onDelete: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSelected: Boolean = false,
+    onRestore: () -> Unit = {},
+    onDeleteForever: () -> Unit = {}
 ) {
     val doc = item.document
+    val isTrashed = doc.inTrash()
     val type = doc.resolvedType()
     val accent = formatAccentColor(type)
     var menuExpanded by remember { mutableStateOf(false) }
@@ -343,8 +379,17 @@ fun DocumentListRow(
             .clickable(onClick = onOpen)
             .testTag("doc_row_${doc.id}"),
         shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+            } else {
+                MaterialTheme.colorScheme.surface
+            }
+        ),
+        border = BorderStroke(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        )
     ) {
         Row(
             modifier = Modifier
@@ -384,7 +429,7 @@ fun DocumentListRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (doc.pinned) {
+                    if (!isTrashed && doc.pinned) {
                         Icon(
                             imageVector = Icons.Filled.Bookmark,
                             contentDescription = "Pinned",
@@ -394,7 +439,11 @@ fun DocumentListRow(
                     }
                 }
                 Text(
-                    text = "${type.label} • ${doc.folderName} • ${doc.pageCount}p • ${formatFileSize(doc.sizeBytes)}",
+                    text = if (isTrashed) {
+                        "${type.label} • Trashed ${formatTimestamp(doc.trashedAt ?: doc.updatedAt)}"
+                    } else {
+                        "${type.label} • ${doc.folderName} • ${doc.pageCount}p • ${formatFileSize(doc.sizeBytes)}"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -404,12 +453,27 @@ fun DocumentListRow(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onTogglePin) {
-                    Icon(
-                        imageVector = if (doc.pinned) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
-                        contentDescription = if (doc.pinned) "Unpin" else "Pin",
-                        tint = if (doc.pinned) accent else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                if (isTrashed) {
+                    IconButton(
+                        onClick = onRestore,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("restore_doc_${doc.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.RestoreFromTrash,
+                            contentDescription = "Restore document",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                } else {
+                    IconButton(onClick = onTogglePin) {
+                        Icon(
+                            imageVector = if (doc.pinned) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
+                            contentDescription = if (doc.pinned) "Unpin" else "Pin",
+                            tint = if (doc.pinned) accent else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 Box {
                     IconButton(onClick = { menuExpanded = true }) {
@@ -421,11 +485,14 @@ fun DocumentListRow(
                     }
                     DocumentActionsMenu(
                         expanded = menuExpanded,
+                        isTrashed = isTrashed,
                         onDismiss = { menuExpanded = false },
                         onExport = onExport,
                         onShare = onShare,
                         onMoveFolder = onMoveFolder,
-                        onDelete = onDelete
+                        onDelete = onDelete,
+                        onRestore = onRestore,
+                        onDeleteForever = onDeleteForever
                     )
                 }
             }
@@ -436,39 +503,66 @@ fun DocumentListRow(
 @Composable
 private fun DocumentActionsMenu(
     expanded: Boolean,
+    isTrashed: Boolean,
     onDismiss: () -> Unit,
     onExport: () -> Unit,
     onShare: () -> Unit,
     onMoveFolder: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onRestore: () -> Unit,
+    onDeleteForever: () -> Unit
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        DropdownMenuItem(
-            text = { Text("Save copy to device") },
-            leadingIcon = { Icon(Icons.Outlined.FileDownload, contentDescription = null) },
-            onClick = { onDismiss(); onExport() }
-        )
-        DropdownMenuItem(
-            text = { Text("Share file") },
-            leadingIcon = { Icon(Icons.Outlined.Share, contentDescription = null) },
-            onClick = { onDismiss(); onShare() }
-        )
-        DropdownMenuItem(
-            text = { Text("Move to folder") },
-            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DriveFileMove, contentDescription = null) },
-            onClick = { onDismiss(); onMoveFolder() }
-        )
-        DropdownMenuItem(
-            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
-            leadingIcon = {
-                Icon(
-                    Icons.Outlined.DeleteOutline,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error
-                )
-            },
-            onClick = { onDismiss(); onDelete() }
-        )
+        if (isTrashed) {
+            DropdownMenuItem(
+                text = { Text("Restore") },
+                leadingIcon = { Icon(Icons.Outlined.RestoreFromTrash, contentDescription = null) },
+                onClick = { onDismiss(); onRestore() }
+            )
+            DropdownMenuItem(
+                text = { Text("Save copy to device") },
+                leadingIcon = { Icon(Icons.Outlined.FileDownload, contentDescription = null) },
+                onClick = { onDismiss(); onExport() }
+            )
+            DropdownMenuItem(
+                text = { Text("Delete forever", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Outlined.DeleteForever,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                },
+                onClick = { onDismiss(); onDeleteForever() }
+            )
+        } else {
+            DropdownMenuItem(
+                text = { Text("Save copy to device") },
+                leadingIcon = { Icon(Icons.Outlined.FileDownload, contentDescription = null) },
+                onClick = { onDismiss(); onExport() }
+            )
+            DropdownMenuItem(
+                text = { Text("Share file") },
+                leadingIcon = { Icon(Icons.Outlined.Share, contentDescription = null) },
+                onClick = { onDismiss(); onShare() }
+            )
+            DropdownMenuItem(
+                text = { Text("Move to folder") },
+                leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DriveFileMove, contentDescription = null) },
+                onClick = { onDismiss(); onMoveFolder() }
+            )
+            DropdownMenuItem(
+                text = { Text("Move to Trash", color = MaterialTheme.colorScheme.error) },
+                leadingIcon = {
+                    Icon(
+                        Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                },
+                onClick = { onDismiss(); onDelete() }
+            )
+        }
     }
 }
 

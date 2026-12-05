@@ -513,3 +513,45 @@ test("Chunk rules reject invalid bounds, ghost fields, future timestamps, and cr
   await assertFails(bobViewOfAliceChunks.doc("payload_0").delete());
 });
 
+test("Owner can soft delete (move to Trash), restore, and permanently delete; invalid trashedAt is rejected", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const docsCol = aliceDb.collection("users").doc(ALICE_UID).collection("documents");
+
+  await assertSucceeds(docsCol.doc("doc_trash").set(validCreatePayload(ALICE_UID)));
+
+  // Move to Trash sets trashedAt, unpins, and bumps updatedAt
+  await assertSucceeds(
+    docsCol.doc("doc_trash").update({
+      trashedAt: new Date(Date.now() - 500),
+      pinned: false,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Restore clears trashedAt to null
+  await assertSucceeds(
+    docsCol.doc("doc_trash").update({
+      trashedAt: null,
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Reject future trashedAt or non-timestamp trashedAt
+  await assertFails(
+    docsCol.doc("doc_trash").update({
+      trashedAt: new Date(Date.now() + 60000),
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    docsCol.doc("doc_trash").update({
+      trashedAt: "2026-12-05",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Permanent delete removes doc
+  await assertSucceeds(docsCol.doc("doc_trash").delete());
+});
+
+

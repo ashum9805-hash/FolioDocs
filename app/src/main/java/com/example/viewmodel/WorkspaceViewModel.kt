@@ -17,6 +17,7 @@ import com.example.model.PdfAnnotation
 import com.example.model.PdfPageData
 import com.example.model.PptxSlide
 import com.example.model.SlideTheme
+import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -45,6 +46,12 @@ data class EditorSnapshot(
     val payload: DocumentPayload
 )
 
+data class SyncConflictState(
+    val localSnapshot: EditorSnapshot,
+    val remoteDocument: FolioDocument,
+    val remoteSummary: String
+)
+
 data class WorkspaceUiState(
     val document: FolioDocument,
     val title: String,
@@ -61,7 +68,9 @@ data class WorkspaceUiState(
     val pdfBitmap: Bitmap? = null,
     val isRenderingPdf: Boolean = false,
     val isHydratingCloud: Boolean = false,
-    val cloudHydrationError: String? = null
+    val cloudHydrationError: String? = null,
+    val syncConflict: SyncConflictState? = null,
+    val isRemoteTrashed: Boolean = false
 )
 
 sealed interface WorkspaceEvent {
@@ -72,7 +81,7 @@ sealed interface WorkspaceEvent {
 
 class WorkspaceViewModel(
     private val repository: DocumentRepository,
-    initialDocument: FolioDocument,
+    private val initialDocument: FolioDocument,
     private val isSignedIn: Boolean = true
 ) : ViewModel() {
 
@@ -90,6 +99,7 @@ class WorkspaceViewModel(
         folderName = initialDocument.folderName,
         payload = initialPayload
     )
+    private var baseCloudUpdatedAt: Timestamp? = initialDocument.updatedAt
     private var autoSaveJob: Job? = null
 
     private val _uiState = MutableStateFlow(
@@ -99,7 +109,8 @@ class WorkspaceViewModel(
             folderName = initialDocument.folderName,
             payload = initialPayload,
             isEditMode = isSignedIn && fileType == DocFileType.TXT && !initialNeedsCloudHydration,
-            isHydratingCloud = initialNeedsCloudHydration
+            isHydratingCloud = initialNeedsCloudHydration,
+            isRemoteTrashed = initialDocument.inTrash()
         )
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
@@ -109,7 +120,7 @@ class WorkspaceViewModel(
 
     init {
         if (initialNeedsCloudHydration) {
-            hydrateFromCloud(initialDocument)
+            hydrateFromCloud(initialDocument, startObserverAfter = true)
         } else {
             viewModelScope.launch {
                 repository.fileVault.ensureLocalFileMaterialized(
@@ -121,16 +132,105 @@ class WorkspaceViewModel(
                     renderCurrentPdfPage()
                 }
             }
+            if (isSignedIn) {
+                observeRemoteUpdates()
+            }
         }
     }
 
     fun retryCloudHydration() {
         val current = _uiState.value
         if (current.isHydratingCloud || !isSignedIn) return
-        hydrateFromCloud(current.document)
+        hydrateFromCloud(current.document, startObserverAfter = false)
     }
 
-    private fun hydrateFromCloud(doc: FolioDocument) {
+    private fun Timestamp.isNewerThan(other: Timestamp): Boolean {
+        return seconds > other.seconds || (seconds == other.seconds && nanoseconds > other.nanoseconds)
+    }
+
+    private fun observeRemoteUpdates() {
+        val uid = repository.currentUserIdOrNull() ?: return
+        viewModelScope.launch {
+            repository.observeDocumentUpdates(uid, initialDocument.id).collect { update ->
+                val remote = update?.document ?: return@collect
+                if (update.hasPendingWrites) return@collect
+                val current = _uiState.value
+                if (current.isSaving || current.isHydratingCloud) return@collect
+
+                if (remote.inTrash()) {
+                    autoSaveJob?.cancel()
+                    _uiState.update { it.copy(isRemoteTrashed = true) }
+                    return@collect
+                } else if (current.isRemoteTrashed) {
+                    _uiState.update { it.copy(isRemoteTrashed = false) }
+                }
+
+                val remoteTs = remote.updatedAt
+                val baseTs = baseCloudUpdatedAt
+                val isNewerRemote = when {
+                    remoteTs == null -> false
+                    baseTs == null -> true
+                    else -> remoteTs.isNewerThan(baseTs)
+                }
+                if (!isNewerRemote) return@collect
+
+                val hydratedRemote = repository.hydrateDocumentForWorkspace(remote).getOrElse { remote }
+                val remotePayload = withContext(Dispatchers.Default) {
+                    DocumentContentSerializer.deserialize(fileType, hydratedRemote.contentJson)
+                }
+                val remoteSnapshot = EditorSnapshot(
+                    title = hydratedRemote.title,
+                    folderName = hydratedRemote.folderName,
+                    payload = remotePayload
+                )
+
+                if (remoteSnapshot == lastSavedSnapshot) {
+                    baseCloudUpdatedAt = hydratedRemote.updatedAt
+                    _uiState.update { it.copy(document = hydratedRemote) }
+                    return@collect
+                }
+
+                if (!current.hasUnsavedChanges) {
+                    lastSavedSnapshot = remoteSnapshot
+                    baseCloudUpdatedAt = hydratedRemote.updatedAt
+                    history.clear()
+                    val slideCount = (remotePayload as? DocumentPayload.PptxContent)?.slides?.size ?: 1
+                    val pageCount = (remotePayload as? DocumentPayload.PdfContent)?.pages?.size ?: 1
+                    _uiState.update { state ->
+                        state.copy(
+                            document = hydratedRemote,
+                            title = hydratedRemote.title,
+                            folderName = hydratedRemote.folderName,
+                            payload = remotePayload,
+                            selectedSlideIndex = state.selectedSlideIndex.coerceIn(0, (slideCount - 1).coerceAtLeast(0)),
+                            selectedPdfPageIndex = state.selectedPdfPageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+                            canUndo = false,
+                            canRedo = false,
+                            hasUnsavedChanges = false,
+                            autoSaveState = AutoSaveState.SAVED
+                        )
+                    }
+                    if (fileType == DocFileType.PDF) {
+                        renderCurrentPdfPage()
+                    }
+                    _events.emit(WorkspaceEvent.ShowMessage("Updated from cloud sync"))
+                } else {
+                    autoSaveJob?.cancel()
+                    _uiState.update { state ->
+                        state.copy(
+                            syncConflict = SyncConflictState(
+                                localSnapshot = state.toSnapshot(),
+                                remoteDocument = hydratedRemote,
+                                remoteSummary = hydratedRemote.summary
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun hydrateFromCloud(doc: FolioDocument, startObserverAfter: Boolean) {
         viewModelScope.launch {
             _uiState.update { it.copy(isHydratingCloud = true, cloudHydrationError = null) }
             val result = repository.hydrateDocumentForWorkspace(doc)
@@ -139,6 +239,7 @@ class WorkspaceViewModel(
                     DocumentContentSerializer.deserialize(fileType, hydratedDoc.contentJson)
                 }
                 val currentState = _uiState.value
+                baseCloudUpdatedAt = hydratedDoc.updatedAt ?: baseCloudUpdatedAt
                 if (!currentState.hasUnsavedChanges) {
                     lastSavedSnapshot = EditorSnapshot(
                         title = hydratedDoc.title,
@@ -177,6 +278,9 @@ class WorkspaceViewModel(
                 if (fileType == DocFileType.PDF) {
                     renderCurrentPdfPage()
                 }
+            }
+            if (startObserverAfter && isSignedIn) {
+                observeRemoteUpdates()
             }
         }
     }
@@ -567,17 +671,142 @@ class WorkspaceViewModel(
         }
     }
 
-    // --- SAVE, EXPORT, SHARE ---
+    // --- SAVE, CONFLICT RESOLUTION, EXPORT, SHARE ---
     fun saveChanges() {
         autoSaveJob?.cancel()
         viewModelScope.launch {
-            performSave(isAutoSave = false)
+            performSave(isAutoSave = false, forceOverwrite = false)
         }
     }
 
-    private suspend fun performSave(isAutoSave: Boolean) {
+    fun restoreRemoteTrashed() {
+        if (!isSignedIn) return
+        viewModelScope.launch {
+            repository.restoreDocument(_uiState.value.document.id)
+                .onSuccess {
+                    _uiState.update { it.copy(isRemoteTrashed = false) }
+                    _events.emit(WorkspaceEvent.ShowMessage("Restored document from Trash"))
+                }
+                .onFailure { err ->
+                    _events.emit(
+                        WorkspaceEvent.ShowMessage(err.localizedMessage ?: "Unable to restore document")
+                    )
+                }
+        }
+    }
+
+    fun resolveConflictKeepLocal() {
+        autoSaveJob?.cancel()
+        _uiState.update { it.copy(syncConflict = null) }
+        viewModelScope.launch {
+            performSave(isAutoSave = false, forceOverwrite = true)
+        }
+    }
+
+    fun resolveConflictUseCloud() {
+        val conflict = _uiState.value.syncConflict ?: return
+        autoSaveJob?.cancel()
+        viewModelScope.launch {
+            val remote = conflict.remoteDocument
+            val remotePayload = withContext(Dispatchers.Default) {
+                DocumentContentSerializer.deserialize(fileType, remote.contentJson)
+            }
+            repository.fileVault.writeLocalDocument(remote.id, fileType, remotePayload)
+            lastSavedSnapshot = EditorSnapshot(
+                title = remote.title,
+                folderName = remote.folderName,
+                payload = remotePayload
+            )
+            baseCloudUpdatedAt = remote.updatedAt
+            history.clear()
+            val slideCount = (remotePayload as? DocumentPayload.PptxContent)?.slides?.size ?: 1
+            val pageCount = (remotePayload as? DocumentPayload.PdfContent)?.pages?.size ?: 1
+            _uiState.update { state ->
+                state.copy(
+                    document = remote,
+                    title = remote.title,
+                    folderName = remote.folderName,
+                    payload = remotePayload,
+                    selectedSlideIndex = state.selectedSlideIndex.coerceIn(0, (slideCount - 1).coerceAtLeast(0)),
+                    selectedPdfPageIndex = state.selectedPdfPageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+                    hasUnsavedChanges = false,
+                    canUndo = false,
+                    canRedo = false,
+                    syncConflict = null,
+                    autoSaveState = AutoSaveState.SAVED
+                )
+            }
+            if (fileType == DocFileType.PDF) {
+                renderCurrentPdfPage()
+            }
+            _events.emit(WorkspaceEvent.ShowMessage("Loaded latest cloud version"))
+        }
+    }
+
+    fun resolveConflictKeepBoth() {
+        val conflict = _uiState.value.syncConflict ?: return
+        autoSaveJob?.cancel()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSaving = true) }
+            val local = conflict.localSnapshot
+            val copyTitle = "${local.title.take(140)} (Conflict Copy)"
+            val copyResult = repository.createDocumentWithPayload(
+                title = copyTitle,
+                fileType = fileType,
+                folderName = local.folderName,
+                payload = local.payload
+            )
+            copyResult.onSuccess {
+                val remote = conflict.remoteDocument
+                val remotePayload = withContext(Dispatchers.Default) {
+                    DocumentContentSerializer.deserialize(fileType, remote.contentJson)
+                }
+                repository.fileVault.writeLocalDocument(remote.id, fileType, remotePayload)
+                lastSavedSnapshot = EditorSnapshot(
+                    title = remote.title,
+                    folderName = remote.folderName,
+                    payload = remotePayload
+                )
+                baseCloudUpdatedAt = remote.updatedAt
+                history.clear()
+                val slideCount = (remotePayload as? DocumentPayload.PptxContent)?.slides?.size ?: 1
+                val pageCount = (remotePayload as? DocumentPayload.PdfContent)?.pages?.size ?: 1
+                _uiState.update { state ->
+                    state.copy(
+                        document = remote,
+                        title = remote.title,
+                        folderName = remote.folderName,
+                        payload = remotePayload,
+                        selectedSlideIndex = state.selectedSlideIndex.coerceIn(0, (slideCount - 1).coerceAtLeast(0)),
+                        selectedPdfPageIndex = state.selectedPdfPageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+                        isSaving = false,
+                        hasUnsavedChanges = false,
+                        canUndo = false,
+                        canRedo = false,
+                        syncConflict = null,
+                        autoSaveState = AutoSaveState.SAVED
+                    )
+                }
+                if (fileType == DocFileType.PDF) {
+                    renderCurrentPdfPage()
+                }
+                _events.emit(
+                    WorkspaceEvent.ShowMessage("Saved your edits as \"$copyTitle\" & loaded cloud version")
+                )
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSaving = false) }
+                _events.emit(
+                    WorkspaceEvent.ShowMessage(err.localizedMessage ?: "Failed to save conflict copy")
+                )
+            }
+        }
+    }
+
+    private suspend fun performSave(isAutoSave: Boolean, forceOverwrite: Boolean = false) {
         val state = _uiState.value
         if (state.isSaving || !isSignedIn) return
+        if (state.syncConflict != null && !forceOverwrite) return
+        if (state.isRemoteTrashed) return
         val saveSnapshot = state.toSnapshot()
 
         _uiState.update { it.copy(isSaving = true, autoSaveState = AutoSaveState.SAVING) }
@@ -588,11 +817,14 @@ class WorkspaceViewModel(
             fileType = fileType,
             payload = saveSnapshot.payload,
             pinned = state.document.pinned,
-            sourceUriString = state.document.sourceUriString
+            sourceUriString = state.document.sourceUriString,
+            expectedBaseUpdatedAt = baseCloudUpdatedAt,
+            forceOverwrite = forceOverwrite
         )
 
-        result.onSuccess {
+        result.onSuccess { refreshedDoc ->
             lastSavedSnapshot = saveSnapshot
+            refreshedDoc?.updatedAt?.let { baseCloudUpdatedAt = it }
             val updatedJson = DocumentContentSerializer.serialize(saveSnapshot.payload)
             var stillDirty = false
             _uiState.update { latest ->
@@ -600,8 +832,9 @@ class WorkspaceViewModel(
                 latest.copy(
                     isSaving = false,
                     hasUnsavedChanges = stillDirty,
+                    syncConflict = null,
                     autoSaveState = if (stillDirty) AutoSaveState.PENDING else AutoSaveState.SAVED,
-                    document = latest.document.copy(
+                    document = (refreshedDoc ?: latest.document).copy(
                         title = saveSnapshot.title.ifBlank { "Untitled Document" },
                         folderName = saveSnapshot.folderName.ifBlank { "Workspace" },
                         contentJson = updatedJson
@@ -617,16 +850,31 @@ class WorkspaceViewModel(
                 _events.emit(WorkspaceEvent.SavedAndSynced)
             }
         }.onFailure { err ->
-            _uiState.update { latest ->
-                latest.copy(
-                    isSaving = false,
-                    autoSaveState = AutoSaveState.ERROR
-                )
-            }
-            if (!isAutoSave) {
-                _events.emit(
-                    WorkspaceEvent.ShowMessage(err.localizedMessage ?: "Failed to save changes")
-                )
+            if (err is DocumentRepository.SyncConflictException) {
+                autoSaveJob?.cancel()
+                _uiState.update { latest ->
+                    latest.copy(
+                        isSaving = false,
+                        autoSaveState = AutoSaveState.ERROR,
+                        syncConflict = SyncConflictState(
+                            localSnapshot = saveSnapshot,
+                            remoteDocument = err.remoteDocument,
+                            remoteSummary = err.remoteDocument.summary
+                        )
+                    )
+                }
+            } else {
+                _uiState.update { latest ->
+                    latest.copy(
+                        isSaving = false,
+                        autoSaveState = AutoSaveState.ERROR
+                    )
+                }
+                if (!isAutoSave) {
+                    _events.emit(
+                        WorkspaceEvent.ShowMessage(err.localizedMessage ?: "Failed to save changes")
+                    )
+                }
             }
         }
     }

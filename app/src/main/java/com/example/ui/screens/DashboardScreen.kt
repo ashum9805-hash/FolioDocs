@@ -40,14 +40,18 @@ import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.DeleteForever
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.PersonOutline
+import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -136,13 +140,20 @@ fun DashboardScreen(
     onExportDocument: (FolioDocument) -> Unit,
     onShareDocument: (DocumentListItem) -> Unit,
     onDeleteDocument: (DocumentListItem) -> Unit,
+    onRestoreDocument: (String) -> Unit,
+    onPermanentlyDeleteDocument: (DocumentListItem) -> Unit,
+    onEmptyTrash: () -> Unit,
     onRequestSignIn: (String) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    isSplitPaneList: Boolean = false,
+    selectedDocumentId: String? = null
 ) {
     var showCreateSheet by remember { mutableStateOf(false) }
     var createInitialType by remember { mutableStateOf(DocFileType.DOCX) }
     var moveTargetDoc by remember { mutableStateOf<FolioDocument?>(null) }
-    var deleteCandidate by remember { mutableStateOf<DocumentListItem?>(null) }
+    var permanentDeleteCandidate by remember { mutableStateOf<DocumentListItem?>(null) }
+    var trashedTapCandidate by remember { mutableStateOf<DocumentListItem?>(null) }
+    var showEmptyTrashDialog by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
     var showAccountMenu by remember { mutableStateOf(false) }
 
@@ -435,6 +446,7 @@ fun DashboardScreen(
                 }
 
                 // Filter Chips
+                val trashCount = (dashboardState as? UiState.Success)?.data?.summary?.trashCount ?: 0
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -442,10 +454,15 @@ fun DashboardScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     DashboardFilter.entries.forEach { filter ->
+                        val chipLabel = if (filter == DashboardFilter.TRASH && trashCount > 0) {
+                            "${filter.label} ($trashCount)"
+                        } else {
+                            filter.label
+                        }
                         FilterChip(
                             selected = selectedFilter == filter,
                             onClick = { onFilterSelected(filter) },
-                            label = { Text(filter.label) },
+                            label = { Text(chipLabel) },
                             modifier = Modifier.testTag("filter_chip_${filter.name.lowercase()}")
                         )
                     }
@@ -502,7 +519,8 @@ fun DashboardScreen(
                 }
                 is UiState.Success -> {
                     val data = dashboardState.data
-                    if (data.folders.size > 1) {
+                    val isTrashFilter = selectedFilter == DashboardFilter.TRASH
+                    if (!isTrashFilter && data.folders.size > 1) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -541,7 +559,7 @@ fun DashboardScreen(
                     if (!isSignedIn) {
                         GuestBrowseBanner(
                             onSignInClick = {
-                                onRequestSignIn("Sign in with Google to create, edit, and sync documents across devices.")
+                                onRequestSignIn("Sign in with Google to create, edit, and save documents across devices.")
                             },
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                         )
@@ -551,7 +569,15 @@ fun DashboardScreen(
                         )
                     }
 
-                    if (data.allItems.isNotEmpty()) {
+                    if (isTrashFilter) {
+                        if (data.trashedItems.isNotEmpty()) {
+                            TrashNoticeBanner(
+                                trashedCount = data.trashedItems.size,
+                                onEmptyTrash = { showEmptyTrashDialog = true },
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
+                    } else if (data.allItems.isNotEmpty()) {
                         DashboardMetricsStrip(
                             summary = data.summary,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
@@ -559,21 +585,27 @@ fun DashboardScreen(
                     }
 
                     if (data.filteredItems.isEmpty()) {
-                        EmptyVaultView(
-                            isFiltered = data.allItems.isNotEmpty(),
-                            selectedFolder = selectedFolder,
-                            onImport = onImportFromDevice,
-                            onCreateNew = { openCreateWith(DocFileType.DOCX) }
-                        )
+                        if (isTrashFilter) {
+                            EmptyTrashView(hasSearchQuery = searchQuery.isNotBlank())
+                        } else {
+                            EmptyVaultView(
+                                isFiltered = data.allItems.isNotEmpty(),
+                                selectedFolder = selectedFolder,
+                                onImport = onImportFromDevice,
+                                onCreateNew = { openCreateWith(DocFileType.DOCX) }
+                            )
+                        }
                     } else {
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val columns = when {
+                                isSplitPaneList -> 1
                                 maxWidth >= 840.dp -> 3
                                 maxWidth >= 560.dp -> 2
                                 preferences.isGridView -> 2
                                 else -> 1
                             }
-                            if (preferences.isGridView || columns > 1) {
+                            val useGrid = !isSplitPaneList && (preferences.isGridView || columns > 1)
+                            if (useGrid) {
                                 LazyVerticalGrid(
                                     columns = GridCells.Fixed(columns),
                                     contentPadding = PaddingValues(
@@ -592,7 +624,14 @@ fun DashboardScreen(
                                         DocumentGridCard(
                                             item = item,
                                             isOnline = isOnline,
-                                            onOpen = { onOpenDocument(item.document) },
+                                            isSelected = !item.document.inTrash() && item.document.id == selectedDocumentId,
+                                            onOpen = {
+                                                if (item.document.inTrash()) {
+                                                    trashedTapCandidate = item
+                                                } else {
+                                                    onOpenDocument(item.document)
+                                                }
+                                            },
                                             onTogglePin = { onTogglePin(item) },
                                             onExport = { onExportDocument(item.document) },
                                             onShare = { onShareDocument(item) },
@@ -603,7 +642,9 @@ fun DashboardScreen(
                                                     moveTargetDoc = item.document
                                                 }
                                             },
-                                            onDelete = { deleteCandidate = item }
+                                            onDelete = { onDeleteDocument(item) },
+                                            onRestore = { onRestoreDocument(item.document.id) },
+                                            onDeleteForever = { permanentDeleteCandidate = item }
                                         )
                                     }
                                 }
@@ -624,7 +665,14 @@ fun DashboardScreen(
                                         DocumentListRow(
                                             item = item,
                                             isOnline = isOnline,
-                                            onOpen = { onOpenDocument(item.document) },
+                                            isSelected = !item.document.inTrash() && item.document.id == selectedDocumentId,
+                                            onOpen = {
+                                                if (item.document.inTrash()) {
+                                                    trashedTapCandidate = item
+                                                } else {
+                                                    onOpenDocument(item.document)
+                                                }
+                                            },
                                             onTogglePin = { onTogglePin(item) },
                                             onExport = { onExportDocument(item.document) },
                                             onShare = { onShareDocument(item) },
@@ -635,7 +683,9 @@ fun DashboardScreen(
                                                     moveTargetDoc = item.document
                                                 }
                                             },
-                                            onDelete = { deleteCandidate = item }
+                                            onDelete = { onDeleteDocument(item) },
+                                            onRestore = { onRestoreDocument(item.document.id) },
+                                            onDeleteForever = { permanentDeleteCandidate = item }
                                         )
                                     }
                                 }
@@ -673,25 +723,120 @@ fun DashboardScreen(
         )
     }
 
-    deleteCandidate?.let { item ->
+    trashedTapCandidate?.let { item ->
         AlertDialog(
-            onDismissRequest = { deleteCandidate = null },
-            title = { Text("Delete Document?") },
+            onDismissRequest = { trashedTapCandidate = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Item is in Trash") },
             text = {
-                Text("\"${item.document.title}\" will be removed from your device and cloud workspace.")
+                Text("\"${item.document.title}\" is currently in Trash. Restore it to open and edit, or delete it permanently.")
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onDeleteDocument(item)
-                        deleteCandidate = null
-                    }
+                        onRestoreDocument(item.document.id)
+                        trashedTapCandidate = null
+                    },
+                    modifier = Modifier.testTag("dialog_restore_trashed_button")
                 ) {
-                    Text("Delete")
+                    Icon(Icons.Outlined.RestoreFromTrash, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Restore")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteCandidate = null }) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            permanentDeleteCandidate = item
+                            trashedTapCandidate = null
+                        }
+                    ) {
+                        Text("Delete forever", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { trashedTapCandidate = null }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
+    }
+
+    permanentDeleteCandidate?.let { item ->
+        AlertDialog(
+            onDismissRequest = { permanentDeleteCandidate = null },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteForever,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Delete Forever?") },
+            text = {
+                Text("\"${item.document.title}\" and all synced cloud chunks will be permanently deleted. This cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    onClick = {
+                        onPermanentlyDeleteDocument(item)
+                        permanentDeleteCandidate = null
+                    },
+                    modifier = Modifier.testTag("confirm_permanent_delete_button")
+                ) {
+                    Text("Delete forever")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { permanentDeleteCandidate = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showEmptyTrashDialog) {
+        val count = (dashboardState as? UiState.Success)?.data?.trashedItems?.size ?: 0
+        AlertDialog(
+            onDismissRequest = { showEmptyTrashDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteForever,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = { Text("Empty Trash?") },
+            text = {
+                Text("Permanently delete $count item${if (count == 1) "" else "s"} in Trash? This cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    onClick = {
+                        showEmptyTrashDialog = false
+                        onEmptyTrash()
+                    },
+                    modifier = Modifier.testTag("confirm_empty_trash_button")
+                ) {
+                    Text("Empty Trash")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEmptyTrashDialog = false }) {
                     Text("Cancel")
                 }
             }
@@ -968,5 +1113,95 @@ private fun EmptyVaultView(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TrashNoticeBanner(
+    trashedCount: Int,
+    onEmptyTrash: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.25f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "$trashedCount item${if (trashedCount == 1) "" else "s"} in Trash. Restore or delete forever.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            TextButton(
+                onClick = onEmptyTrash,
+                modifier = Modifier.testTag("empty_trash_button")
+            ) {
+                Text("Empty Trash", color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyTrashView(hasSearchQuery: Boolean) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 28.dp, vertical = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.size(72.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = "Empty trash",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = if (hasSearchQuery) "No matching items in Trash" else "Trash is empty",
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            text = if (hasSearchQuery) {
+                "Clear the search filter to see all trashed documents."
+            } else {
+                "Documents you move to Trash appear here so you can restore or delete them permanently."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
     }
 }

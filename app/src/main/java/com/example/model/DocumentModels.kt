@@ -81,10 +81,13 @@ data class FolioDocument(
     val sourceUriString: String? = null,
     val payloadChunkCount: Int = 0,
     val binaryChunkCount: Int = 0,
+    val trashedAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
     fun resolvedType(): DocFileType = DocFileType.fromRaw(fileType)
+
+    fun inTrash(): Boolean = trashedAt != null
 
     fun toCreateMap(): Map<String, Any> {
         val raw = mutableMapOf<String, Any?>(
@@ -102,6 +105,7 @@ data class FolioDocument(
             "sourceUriString" to sourceUriString?.take(1000),
             "payloadChunkCount" to payloadChunkCount.coerceIn(0, 50),
             "binaryChunkCount" to binaryChunkCount.coerceIn(0, 50),
+            "trashedAt" to trashedAt,
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
