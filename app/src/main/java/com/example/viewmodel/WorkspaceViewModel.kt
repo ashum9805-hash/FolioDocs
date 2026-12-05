@@ -18,6 +18,8 @@ import com.example.model.PdfPageData
 import com.example.model.PptxSlide
 import com.example.model.SlideTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +31,20 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
+enum class AutoSaveState {
+    IDLE,
+    PENDING,
+    SAVING,
+    SAVED,
+    ERROR
+}
+
+data class EditorSnapshot(
+    val title: String,
+    val folderName: String,
+    val payload: DocumentPayload
+)
+
 data class WorkspaceUiState(
     val document: FolioDocument,
     val title: String,
@@ -37,10 +53,15 @@ data class WorkspaceUiState(
     val isEditMode: Boolean = false,
     val hasUnsavedChanges: Boolean = false,
     val isSaving: Boolean = false,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
+    val autoSaveState: AutoSaveState = AutoSaveState.IDLE,
     val selectedSlideIndex: Int = 0,
     val selectedPdfPageIndex: Int = 0,
     val pdfBitmap: Bitmap? = null,
-    val isRenderingPdf: Boolean = false
+    val isRenderingPdf: Boolean = false,
+    val isHydratingCloud: Boolean = false,
+    val cloudHydrationError: String? = null
 )
 
 sealed interface WorkspaceEvent {
@@ -58,6 +79,18 @@ class WorkspaceViewModel(
     private val fileType: DocFileType = initialDocument.resolvedType()
     private val initialPayload: DocumentPayload =
         DocumentContentSerializer.deserialize(fileType, initialDocument.contentJson)
+    private val initialNeedsCloudHydration: Boolean = isSignedIn && (
+        (initialDocument.payloadChunkCount > 0 && initialDocument.contentJson.isBlank()) ||
+            (initialDocument.binaryChunkCount > 0 && !repository.fileVault.hasLocalFile(initialDocument.id, fileType))
+        )
+
+    private val history = EditorHistory<EditorSnapshot>()
+    private var lastSavedSnapshot = EditorSnapshot(
+        title = initialDocument.title,
+        folderName = initialDocument.folderName,
+        payload = initialPayload
+    )
+    private var autoSaveJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         WorkspaceUiState(
@@ -65,7 +98,8 @@ class WorkspaceViewModel(
             title = initialDocument.title,
             folderName = initialDocument.folderName,
             payload = initialPayload,
-            isEditMode = isSignedIn && fileType == DocFileType.TXT
+            isEditMode = isSignedIn && fileType == DocFileType.TXT && !initialNeedsCloudHydration,
+            isHydratingCloud = initialNeedsCloudHydration
         )
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
@@ -74,14 +108,75 @@ class WorkspaceViewModel(
     val events = _events.asSharedFlow()
 
     init {
+        if (initialNeedsCloudHydration) {
+            hydrateFromCloud(initialDocument)
+        } else {
+            viewModelScope.launch {
+                repository.fileVault.ensureLocalFileMaterialized(
+                    docId = initialDocument.id,
+                    fileType = fileType,
+                    contentJson = initialDocument.contentJson
+                )
+                if (fileType == DocFileType.PDF) {
+                    renderCurrentPdfPage()
+                }
+            }
+        }
+    }
+
+    fun retryCloudHydration() {
+        val current = _uiState.value
+        if (current.isHydratingCloud || !isSignedIn) return
+        hydrateFromCloud(current.document)
+    }
+
+    private fun hydrateFromCloud(doc: FolioDocument) {
         viewModelScope.launch {
-            repository.fileVault.ensureLocalFileMaterialized(
-                docId = initialDocument.id,
-                fileType = fileType,
-                contentJson = initialDocument.contentJson
-            )
-            if (fileType == DocFileType.PDF) {
-                renderCurrentPdfPage()
+            _uiState.update { it.copy(isHydratingCloud = true, cloudHydrationError = null) }
+            val result = repository.hydrateDocumentForWorkspace(doc)
+            result.onSuccess { hydratedDoc ->
+                val hydratedPayload = withContext(Dispatchers.Default) {
+                    DocumentContentSerializer.deserialize(fileType, hydratedDoc.contentJson)
+                }
+                val currentState = _uiState.value
+                if (!currentState.hasUnsavedChanges) {
+                    lastSavedSnapshot = EditorSnapshot(
+                        title = hydratedDoc.title,
+                        folderName = hydratedDoc.folderName,
+                        payload = hydratedPayload
+                    )
+                    _uiState.update { state ->
+                        state.copy(
+                            document = hydratedDoc,
+                            payload = hydratedPayload,
+                            isHydratingCloud = false,
+                            cloudHydrationError = null
+                        )
+                    }
+                } else {
+                    _uiState.update { state ->
+                        state.copy(
+                            document = hydratedDoc,
+                            isHydratingCloud = false,
+                            cloudHydrationError = null
+                        )
+                    }
+                }
+                if (fileType == DocFileType.PDF) {
+                    renderCurrentPdfPage()
+                }
+            }.onFailure { err ->
+                val message = err.localizedMessage ?: "Unable to download large cloud content."
+                _uiState.update { state ->
+                    state.copy(
+                        isHydratingCloud = false,
+                        cloudHydrationError = message
+                    )
+                }
+                _events.emit(WorkspaceEvent.ShowMessage(message))
+                if (fileType == DocFileType.PDF) {
+                    renderCurrentPdfPage()
+                }
             }
         }
     }
@@ -91,24 +186,112 @@ class WorkspaceViewModel(
     }
 
     fun updateTitle(newTitle: String) {
-        _uiState.update {
-            it.copy(title = newTitle.take(160), hasUnsavedChanges = true)
+        applyEdit(editGroup = null) { state ->
+            state.copy(title = newTitle.take(160))
         }
     }
 
     fun updateFolder(newFolder: String) {
-        _uiState.update {
-            it.copy(folderName = newFolder.take(40), hasUnsavedChanges = true)
+        applyEdit(editGroup = null) { state ->
+            state.copy(folderName = newFolder.take(40))
+        }
+    }
+
+    // --- UNDO / REDO ---
+    fun undo() {
+        val currentState = _uiState.value
+        val currentSnapshot = currentState.toSnapshot()
+        val previous = history.undo(currentSnapshot) ?: return
+        applyRestoredSnapshot(previous)
+    }
+
+    fun redo() {
+        val currentState = _uiState.value
+        val currentSnapshot = currentState.toSnapshot()
+        val next = history.redo(currentSnapshot) ?: return
+        applyRestoredSnapshot(next)
+    }
+
+    private fun applyRestoredSnapshot(snapshot: EditorSnapshot) {
+        val dirty = snapshot != lastSavedSnapshot
+        _uiState.update { state ->
+            val slideCount = (snapshot.payload as? DocumentPayload.PptxContent)?.slides?.size ?: 1
+            val pageCount = (snapshot.payload as? DocumentPayload.PdfContent)?.pages?.size ?: 1
+            state.copy(
+                title = snapshot.title,
+                folderName = snapshot.folderName,
+                payload = snapshot.payload,
+                selectedSlideIndex = state.selectedSlideIndex.coerceIn(0, (slideCount - 1).coerceAtLeast(0)),
+                selectedPdfPageIndex = state.selectedPdfPageIndex.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+                hasUnsavedChanges = dirty,
+                canUndo = history.canUndo,
+                canRedo = history.canRedo,
+                autoSaveState = when {
+                    state.isSaving -> AutoSaveState.SAVING
+                    dirty -> AutoSaveState.PENDING
+                    else -> AutoSaveState.SAVED
+                }
+            )
+        }
+        if (dirty) {
+            scheduleAutoSave()
+        } else {
+            autoSaveJob?.cancel()
+        }
+    }
+
+    private inline fun applyEdit(
+        editGroup: String?,
+        transform: (WorkspaceUiState) -> WorkspaceUiState
+    ) {
+        var didChange = false
+        var isDirty = false
+        _uiState.update { current ->
+            val updated = transform(current)
+            val prevSnap = current.toSnapshot()
+            val nextSnap = updated.toSnapshot()
+            if (prevSnap != nextSnap) {
+                history.record(prevSnap, nextSnap, editGroup = editGroup)
+                didChange = true
+            }
+            isDirty = nextSnap != lastSavedSnapshot
+            updated.copy(
+                hasUnsavedChanges = isDirty,
+                canUndo = history.canUndo,
+                canRedo = history.canRedo,
+                autoSaveState = when {
+                    updated.isSaving -> AutoSaveState.SAVING
+                    isDirty -> AutoSaveState.PENDING
+                    else -> updated.autoSaveState
+                }
+            )
+        }
+        if (didChange) {
+            if (isDirty) scheduleAutoSave() else autoSaveJob?.cancel()
+        }
+    }
+
+    private fun scheduleAutoSave() {
+        if (!isSignedIn) return
+        autoSaveJob?.cancel()
+        autoSaveJob = viewModelScope.launch {
+            delay(AUTO_SAVE_DEBOUNCE_MS)
+            performSave(isAutoSave = true)
+        }
+    }
+
+    fun flushPendingSave() {
+        if (!isSignedIn || !_uiState.value.hasUnsavedChanges) return
+        autoSaveJob?.cancel()
+        viewModelScope.launch {
+            performSave(isAutoSave = true)
         }
     }
 
     // --- TXT OPERATIONS ---
     fun updateTxtText(text: String) {
-        _uiState.update { state ->
-            state.copy(
-                payload = DocumentPayload.TxtContent(text),
-                hasUnsavedChanges = true
-            )
+        applyEdit(editGroup = "txt") { state ->
+            state.copy(payload = DocumentPayload.TxtContent(text))
         }
     }
 
@@ -122,44 +305,46 @@ class WorkspaceViewModel(
             idx = current.indexOf(find, idx + find.length, ignoreCase = false)
         }
         if (count > 0) {
-            updateTxtText(current.replace(find, replace))
+            applyEdit(editGroup = null) { state ->
+                state.copy(payload = DocumentPayload.TxtContent(current.replace(find, replace)))
+            }
         }
         return count
     }
 
     // --- DOCX OPERATIONS ---
     fun updateDocxBlock(blockId: String, newText: String) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = "docx:$blockId") { blocks ->
             blocks.map { if (it.id == blockId) it.copy(text = newText) else it }
         }
     }
 
     fun updateDocxBlockStyle(blockId: String, style: DocxBlockStyle) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = null) { blocks ->
             blocks.map { if (it.id == blockId) it.copy(style = style) else it }
         }
     }
 
     fun toggleDocxBold(blockId: String) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = null) { blocks ->
             blocks.map { if (it.id == blockId) it.copy(bold = !it.bold) else it }
         }
     }
 
     fun toggleDocxItalic(blockId: String) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = null) { blocks ->
             blocks.map { if (it.id == blockId) it.copy(italic = !it.italic) else it }
         }
     }
 
     fun addDocxBlock(style: DocxBlockStyle) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = null) { blocks ->
             blocks + DocxBlock(style = style, text = "")
         }
     }
 
     fun moveDocxBlock(blockId: String, direction: Int) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = null) { blocks ->
             val idx = blocks.indexOfFirst { it.id == blockId }
             val target = idx + direction
             if (idx < 0 || target !in blocks.indices) return@updateDocx blocks
@@ -171,18 +356,18 @@ class WorkspaceViewModel(
     }
 
     fun deleteDocxBlock(blockId: String) {
-        updateDocx { blocks ->
+        updateDocx(editGroup = null) { blocks ->
             if (blocks.size <= 1) blocks else blocks.filterNot { it.id == blockId }
         }
     }
 
-    private inline fun updateDocx(transform: (List<DocxBlock>) -> List<DocxBlock>) {
-        _uiState.update { state ->
-            val current = (state.payload as? DocumentPayload.DocxContent) ?: return@update state
-            state.copy(
-                payload = current.copy(blocks = transform(current.blocks)),
-                hasUnsavedChanges = true
-            )
+    private inline fun updateDocx(
+        editGroup: String?,
+        transform: (List<DocxBlock>) -> List<DocxBlock>
+    ) {
+        applyEdit(editGroup = editGroup) { state ->
+            val current = (state.payload as? DocumentPayload.DocxContent) ?: return@applyEdit state
+            state.copy(payload = current.copy(blocks = transform(current.blocks)))
         }
     }
 
@@ -200,8 +385,9 @@ class WorkspaceViewModel(
         notes: String? = null,
         themeId: String? = null
     ) {
-        _uiState.update { state ->
-            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@update state
+        val group = if (themeId != null) null else "pptx:${_uiState.value.selectedSlideIndex}"
+        applyEdit(editGroup = group) { state ->
+            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@applyEdit state
             val idx = state.selectedSlideIndex.coerceIn(0, (pptx.slides.size - 1).coerceAtLeast(0))
             val updatedSlides = pptx.slides.mapIndexed { i, slide ->
                 if (i != idx) slide
@@ -212,13 +398,13 @@ class WorkspaceViewModel(
                     themeId = themeId ?: slide.themeId
                 )
             }
-            state.copy(payload = pptx.copy(slides = updatedSlides), hasUnsavedChanges = true)
+            state.copy(payload = pptx.copy(slides = updatedSlides))
         }
     }
 
     fun addSlide() {
-        _uiState.update { state ->
-            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@update state
+        applyEdit(editGroup = null) { state ->
+            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@applyEdit state
             val newSlide = PptxSlide(
                 title = "Slide ${pptx.slides.size + 1}",
                 bullets = listOf("Key point 1", "Key point 2"),
@@ -228,17 +414,16 @@ class WorkspaceViewModel(
             val newSlides = pptx.slides + newSlide
             state.copy(
                 payload = pptx.copy(slides = newSlides),
-                selectedSlideIndex = newSlides.lastIndex,
-                hasUnsavedChanges = true
+                selectedSlideIndex = newSlides.lastIndex
             )
         }
     }
 
     fun duplicateCurrentSlide() {
-        _uiState.update { state ->
-            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@update state
+        applyEdit(editGroup = null) { state ->
+            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@applyEdit state
             val idx = state.selectedSlideIndex.coerceIn(0, (pptx.slides.size - 1).coerceAtLeast(0))
-            val source = pptx.slides.getOrNull(idx) ?: return@update state
+            val source = pptx.slides.getOrNull(idx) ?: return@applyEdit state
             val copy = source.copy(
                 id = UUID.randomUUID().toString(),
                 title = "${source.title} (Copy)"
@@ -246,40 +431,37 @@ class WorkspaceViewModel(
             val mutable = pptx.slides.toMutableList().apply { add(idx + 1, copy) }
             state.copy(
                 payload = pptx.copy(slides = mutable),
-                selectedSlideIndex = idx + 1,
-                hasUnsavedChanges = true
+                selectedSlideIndex = idx + 1
             )
         }
     }
 
     fun moveCurrentSlide(direction: Int) {
-        _uiState.update { state ->
-            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@update state
+        applyEdit(editGroup = null) { state ->
+            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@applyEdit state
             val idx = state.selectedSlideIndex
             val target = idx + direction
-            if (idx !in pptx.slides.indices || target !in pptx.slides.indices) return@update state
+            if (idx !in pptx.slides.indices || target !in pptx.slides.indices) return@applyEdit state
             val mutable = pptx.slides.toMutableList().apply {
                 val s = removeAt(idx)
                 add(target, s)
             }
             state.copy(
                 payload = pptx.copy(slides = mutable),
-                selectedSlideIndex = target,
-                hasUnsavedChanges = true
+                selectedSlideIndex = target
             )
         }
     }
 
     fun deleteCurrentSlide() {
-        _uiState.update { state ->
-            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@update state
-            if (pptx.slides.size <= 1) return@update state
+        applyEdit(editGroup = null) { state ->
+            val pptx = state.payload as? DocumentPayload.PptxContent ?: return@applyEdit state
+            if (pptx.slides.size <= 1) return@applyEdit state
             val idx = state.selectedSlideIndex.coerceIn(0, pptx.slides.lastIndex)
             val remaining = pptx.slides.toMutableList().apply { removeAt(idx) }
             state.copy(
                 payload = pptx.copy(slides = remaining),
-                selectedSlideIndex = idx.coerceAtMost(remaining.lastIndex),
-                hasUnsavedChanges = true
+                selectedSlideIndex = idx.coerceAtMost(remaining.lastIndex)
             )
         }
     }
@@ -295,8 +477,9 @@ class WorkspaceViewModel(
     }
 
     fun updateCurrentPdfPageText(heading: String? = null, body: String? = null) {
-        _uiState.update { state ->
-            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@update state
+        val group = "pdf:${_uiState.value.selectedPdfPageIndex}"
+        applyEdit(editGroup = group) { state ->
+            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@applyEdit state
             val idx = state.selectedPdfPageIndex.coerceIn(0, (pdf.pages.size - 1).coerceAtLeast(0))
             val updatedPages = pdf.pages.mapIndexed { i, p ->
                 if (i != idx) p else p.copy(
@@ -304,16 +487,13 @@ class WorkspaceViewModel(
                     body = body ?: p.body
                 )
             }
-            state.copy(
-                payload = pdf.copy(pages = updatedPages),
-                hasUnsavedChanges = true
-            )
+            state.copy(payload = pdf.copy(pages = updatedPages))
         }
     }
 
     fun addPdfPage() {
-        _uiState.update { state ->
-            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@update state
+        applyEdit(editGroup = null) { state ->
+            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@applyEdit state
             val nextNum = pdf.pages.size + 1
             val updatedPages = pdf.pages + PdfPageData(
                 pageNumber = nextNum,
@@ -322,24 +502,22 @@ class WorkspaceViewModel(
             )
             state.copy(
                 payload = pdf.copy(pages = updatedPages),
-                selectedPdfPageIndex = updatedPages.lastIndex,
-                hasUnsavedChanges = true
+                selectedPdfPageIndex = updatedPages.lastIndex
             )
         }
         renderCurrentPdfPage()
     }
 
     fun deleteCurrentPdfPage() {
-        _uiState.update { state ->
-            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@update state
-            if (pdf.pages.size <= 1) return@update state
+        applyEdit(editGroup = null) { state ->
+            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@applyEdit state
+            if (pdf.pages.size <= 1) return@applyEdit state
             val idx = state.selectedPdfPageIndex.coerceIn(0, pdf.pages.lastIndex)
             val remaining = pdf.pages.toMutableList().apply { removeAt(idx) }
                 .mapIndexed { i, page -> page.copy(pageNumber = i + 1) }
             state.copy(
                 payload = pdf.copy(pages = remaining),
-                selectedPdfPageIndex = idx.coerceAtMost(remaining.lastIndex),
-                hasUnsavedChanges = true
+                selectedPdfPageIndex = idx.coerceAtMost(remaining.lastIndex)
             )
         }
         renderCurrentPdfPage()
@@ -347,8 +525,8 @@ class WorkspaceViewModel(
 
     fun addPdfAnnotation(text: String, xFraction: Float, yFraction: Float, colorHex: String) {
         if (text.isBlank()) return
-        _uiState.update { state ->
-            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@update state
+        applyEdit(editGroup = null) { state ->
+            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@applyEdit state
             val idx = state.selectedPdfPageIndex.coerceIn(0, (pdf.pages.size - 1).coerceAtLeast(0))
             val annotation = PdfAnnotation(
                 text = text.trim(),
@@ -359,26 +537,20 @@ class WorkspaceViewModel(
             val updatedPages = pdf.pages.mapIndexed { i, p ->
                 if (i != idx) p else p.copy(annotations = p.annotations + annotation)
             }
-            state.copy(
-                payload = pdf.copy(pages = updatedPages),
-                hasUnsavedChanges = true
-            )
+            state.copy(payload = pdf.copy(pages = updatedPages))
         }
     }
 
     fun removePdfAnnotation(annotationId: String) {
-        _uiState.update { state ->
-            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@update state
+        applyEdit(editGroup = null) { state ->
+            val pdf = state.payload as? DocumentPayload.PdfContent ?: return@applyEdit state
             val idx = state.selectedPdfPageIndex.coerceIn(0, (pdf.pages.size - 1).coerceAtLeast(0))
             val updatedPages = pdf.pages.mapIndexed { i, p ->
                 if (i != idx) p else p.copy(
                     annotations = p.annotations.filterNot { it.id == annotationId }
                 )
             }
-            state.copy(
-                payload = pdf.copy(pages = updatedPages),
-                hasUnsavedChanges = true
-            )
+            state.copy(payload = pdf.copy(pages = updatedPages))
         }
     }
 
@@ -397,37 +569,61 @@ class WorkspaceViewModel(
 
     // --- SAVE, EXPORT, SHARE ---
     fun saveChanges() {
-        val state = _uiState.value
-        if (state.isSaving) return
+        autoSaveJob?.cancel()
         viewModelScope.launch {
-            _uiState.update { it.copy(isSaving = true) }
-            val result = repository.saveDocumentEdits(
-                docId = state.document.id,
-                title = state.title,
-                folderName = state.folderName,
-                fileType = fileType,
-                payload = state.payload,
-                pinned = state.document.pinned,
-                sourceUriString = state.document.sourceUriString
-            )
-            _uiState.update { it.copy(isSaving = false) }
-            result.onSuccess {
-                val updatedJson = DocumentContentSerializer.serialize(state.payload)
-                _uiState.update {
-                    it.copy(
-                        hasUnsavedChanges = false,
-                        document = it.document.copy(
-                            title = state.title.ifBlank { "Untitled Document" },
-                            folderName = state.folderName.ifBlank { "Workspace" },
-                            contentJson = updatedJson
-                        )
+            performSave(isAutoSave = false)
+        }
+    }
+
+    private suspend fun performSave(isAutoSave: Boolean) {
+        val state = _uiState.value
+        if (state.isSaving || !isSignedIn) return
+        val saveSnapshot = state.toSnapshot()
+
+        _uiState.update { it.copy(isSaving = true, autoSaveState = AutoSaveState.SAVING) }
+        val result = repository.saveDocumentEdits(
+            docId = state.document.id,
+            title = saveSnapshot.title,
+            folderName = saveSnapshot.folderName,
+            fileType = fileType,
+            payload = saveSnapshot.payload,
+            pinned = state.document.pinned,
+            sourceUriString = state.document.sourceUriString
+        )
+
+        result.onSuccess {
+            lastSavedSnapshot = saveSnapshot
+            val updatedJson = DocumentContentSerializer.serialize(saveSnapshot.payload)
+            var stillDirty = false
+            _uiState.update { latest ->
+                stillDirty = latest.toSnapshot() != saveSnapshot
+                latest.copy(
+                    isSaving = false,
+                    hasUnsavedChanges = stillDirty,
+                    autoSaveState = if (stillDirty) AutoSaveState.PENDING else AutoSaveState.SAVED,
+                    document = latest.document.copy(
+                        title = saveSnapshot.title.ifBlank { "Untitled Document" },
+                        folderName = saveSnapshot.folderName.ifBlank { "Workspace" },
+                        contentJson = updatedJson
                     )
-                }
-                if (fileType == DocFileType.PDF) {
-                    renderCurrentPdfPage()
-                }
+                )
+            }
+            if (fileType == DocFileType.PDF) {
+                renderCurrentPdfPage()
+            }
+            if (stillDirty) {
+                scheduleAutoSave()
+            } else if (!isAutoSave) {
                 _events.emit(WorkspaceEvent.SavedAndSynced)
-            }.onFailure { err ->
+            }
+        }.onFailure { err ->
+            _uiState.update { latest ->
+                latest.copy(
+                    isSaving = false,
+                    autoSaveState = AutoSaveState.ERROR
+                )
+            }
+            if (!isAutoSave) {
                 _events.emit(
                     WorkspaceEvent.ShowMessage(err.localizedMessage ?: "Failed to save changes")
                 )
@@ -438,7 +634,6 @@ class WorkspaceViewModel(
     fun exportToDevice(destinationUri: Uri) {
         val state = _uiState.value
         viewModelScope.launch {
-            // Write current in-memory edits to local file before exporting
             repository.fileVault.writeLocalDocument(state.document.id, fileType, state.payload)
             val contentJson = DocumentContentSerializer.serialize(state.payload)
             val result = repository.fileVault.exportToUri(
@@ -478,5 +673,15 @@ class WorkspaceViewModel(
                 )
             }
         }
+    }
+
+    private fun WorkspaceUiState.toSnapshot() = EditorSnapshot(
+        title = title,
+        folderName = folderName,
+        payload = payload
+    )
+
+    private companion object {
+        const val AUTO_SAVE_DEBOUNCE_MS = 2000L
     }
 }

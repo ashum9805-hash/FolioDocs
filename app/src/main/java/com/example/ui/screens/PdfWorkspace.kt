@@ -1,13 +1,17 @@
 package com.example.ui.screens
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,9 +22,13 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -31,6 +39,8 @@ import androidx.compose.material.icons.automirrored.outlined.StickyNote2
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.AlertDialog
@@ -39,34 +49,56 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.example.model.DocumentPayload
 import com.example.model.PdfPageData
+import com.example.ui.components.DocumentSearchBar
+import com.example.ui.theme.DocxCobalt
+import com.example.ui.theme.InkMuted
+import com.example.ui.theme.InkSlate
+import com.example.ui.theme.PdfTerracotta
+import com.example.ui.theme.PptxSaffron
+import com.example.ui.theme.TxtSage
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PdfWorkspace(
     content: DocumentPayload.PdfContent,
@@ -89,18 +121,52 @@ fun PdfWorkspace(
     val currentPage = pages.getOrNull(safeIndex) ?: PdfPageData(pageNumber = 1)
 
     var zoomLevel by remember { mutableFloatStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
     var pendingNoteCoords by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var noteInput by remember { mutableStateOf("") }
     var noteColorHex by remember { mutableStateOf("#2347D5") }
 
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeMatchIndex by remember { mutableIntStateOf(0) }
+    var showPageGridSheet by remember { mutableStateOf(false) }
+
+    val matchingPageIndices = remember(pages, searchQuery) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            emptyList()
+        } else {
+            pages.mapIndexedNotNull { index, page ->
+                val matches = page.heading.contains(trimmed, ignoreCase = true) ||
+                    page.body.contains(trimmed, ignoreCase = true) ||
+                    page.annotations.any { it.text.contains(trimmed, ignoreCase = true) }
+                if (matches) index else null
+            }
+        }
+    }
+
+    LaunchedEffect(matchingPageIndices) {
+        activeMatchIndex = 0
+        val first = matchingPageIndices.firstOrNull()
+        if (first != null && first != safeIndex) {
+            onSelectPage(first)
+        }
+    }
+
+    LaunchedEffect(safeIndex) {
+        zoomLevel = 1f
+        panOffset = Offset.Zero
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Page Navigation & Zoom Bar
+        // Page Navigation, Thumbnail Jump, Search & Zoom Bar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -114,8 +180,12 @@ fun PdfWorkspace(
                     Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Previous page")
                 }
                 Text(
-                    text = "Page ${safeIndex + 1} / ${pages.size}",
-                    style = MaterialTheme.typography.titleSmall
+                    text = "${safeIndex + 1} / ${pages.size}",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { showPageGridSheet = true }
+                        .padding(horizontal = 6.dp, vertical = 6.dp)
                 )
                 IconButton(
                     onClick = { onSelectPage(safeIndex + 1) },
@@ -123,30 +193,93 @@ fun PdfWorkspace(
                 ) {
                     Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Next page")
                 }
+                IconButton(
+                    onClick = { showPageGridSheet = true },
+                    modifier = Modifier.testTag("pdf_page_grid_button")
+                ) {
+                    Icon(Icons.Outlined.GridView, "Page grid jump")
+                }
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
-                    onClick = { zoomLevel = (zoomLevel - 0.25f).coerceAtLeast(1f) },
+                    onClick = { showSearch = !showSearch },
+                    modifier = Modifier.testTag("pdf_search_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = "Search inside PDF",
+                        tint = if (showSearch) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        val nextZoom = (zoomLevel - 0.25f).coerceAtLeast(1f)
+                        zoomLevel = nextZoom
+                        if (nextZoom <= 1.01f) panOffset = Offset.Zero
+                    },
                     enabled = zoomLevel > 1f
                 ) {
                     Icon(Icons.Outlined.ZoomOut, "Zoom out")
                 }
                 Text(
                     text = "${(zoomLevel * 100).roundToInt()}%",
-                    style = MaterialTheme.typography.labelSmall
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = zoomLevel > 1.01f) {
+                            zoomLevel = 1f
+                            panOffset = Offset.Zero
+                        }
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
                 )
                 IconButton(
-                    onClick = { zoomLevel = (zoomLevel + 0.25f).coerceAtMost(2f) },
-                    enabled = zoomLevel < 2f
+                    onClick = { zoomLevel = (zoomLevel + 0.25f).coerceAtMost(3f) },
+                    enabled = zoomLevel < 3f
                 ) {
                     Icon(Icons.Outlined.ZoomIn, "Zoom in")
                 }
             }
         }
 
+        AnimatedVisibility(visible = showSearch) {
+            val activePage = matchingPageIndices.getOrNull(activeMatchIndex)
+            DocumentSearchBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                matchCount = matchingPageIndices.size,
+                activeMatchIndex = activeMatchIndex,
+                onPreviousMatch = {
+                    if (matchingPageIndices.isNotEmpty()) {
+                        activeMatchIndex = if (activeMatchIndex <= 0) {
+                            matchingPageIndices.lastIndex
+                        } else {
+                            activeMatchIndex - 1
+                        }
+                        onSelectPage(matchingPageIndices[activeMatchIndex])
+                    }
+                },
+                onNextMatch = {
+                    if (matchingPageIndices.isNotEmpty()) {
+                        activeMatchIndex = (activeMatchIndex + 1) % matchingPageIndices.size
+                        onSelectPage(matchingPageIndices[activeMatchIndex])
+                    }
+                },
+                onClose = {
+                    showSearch = false
+                    searchQuery = ""
+                },
+                placeholder = "Search PDF text & stamps…",
+                matchLabel = if (matchingPageIndices.isEmpty() || activePage == null) {
+                    null
+                } else {
+                    "Match ${activeMatchIndex + 1} of ${matchingPageIndices.size} • Page ${activePage + 1}"
+                }
+            )
+        }
+
         if (!isEditMode) {
-            // Rendered PDF Page Surface + Tap-to-Annotate
+            // Rendered PDF Page Surface + Pinch-to-Zoom + Tap-to-Annotate
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -154,12 +287,13 @@ fun PdfWorkspace(
             ) {
                 Text(
                     text = if (isSignedIn) {
-                        "Tap anywhere on the page to pin a note stamp"
+                        "Pinch to zoom • Tap page to pin a stamp"
                     } else {
-                        "Reading preview • Sign in to annotate or edit"
+                        "Pinch or double-tap to zoom • Sign in to edit"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
                 )
                 AssistChip(
                     onClick = {
@@ -174,38 +308,90 @@ fun PdfWorkspace(
                 )
             }
 
-            Box(
+            val density = LocalDensity.current
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
+                    .aspectRatio(1f / 1.414f)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clipToBounds()
             ) {
-                BoxWithConstraints(
+                val widthPx = with(density) { maxWidth.toPx() }
+                val heightPx = with(density) { maxHeight.toPx() }
+
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .then(
-                            if (zoomLevel > 1f) Modifier.padding(end = 16.dp) else Modifier
-                        )
+                        .fillMaxSize()
+                        .pointerInput(safeIndex, widthPx, heightPx) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount >= 2) {
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        val nextZoom = (zoomLevel * zoomChange).coerceIn(1f, 3f)
+                                        val maxPanX = (widthPx * (nextZoom - 1f)) / 2f
+                                        val maxPanY = (heightPx * (nextZoom - 1f)) / 2f
+                                        zoomLevel = nextZoom
+                                        panOffset = if (nextZoom <= 1.01f) {
+                                            Offset.Zero
+                                        } else {
+                                            Offset(
+                                                x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                                y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                            )
+                                        }
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    } else if (pressedCount == 1 && zoomLevel > 1.01f) {
+                                        val panChange = event.calculatePan()
+                                        if (panChange != Offset.Zero) {
+                                            val maxPanX = (widthPx * (zoomLevel - 1f)) / 2f
+                                            val maxPanY = (heightPx * (zoomLevel - 1f)) / 2f
+                                            panOffset = Offset(
+                                                x = (panOffset.x + panChange.x).coerceIn(-maxPanX, maxPanX),
+                                                y = (panOffset.y + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                            )
+                                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        }
                 ) {
-                    val baseWidth = maxWidth * zoomLevel
                     Card(
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = Color.White),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
-                            .size(width = baseWidth, height = baseWidth * 1.414f)
-                            .then(
-                                if (isSignedIn) {
-                                    Modifier.pointerInput(safeIndex) {
-                                        detectTapGestures { offset ->
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = zoomLevel
+                                scaleY = zoomLevel
+                                translationX = panOffset.x
+                                translationY = panOffset.y
+                            }
+                            .pointerInput(safeIndex, isSignedIn) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (zoomLevel > 1.05f) {
+                                            zoomLevel = 1f
+                                            panOffset = Offset.Zero
+                                        } else {
+                                            zoomLevel = 2f
+                                            panOffset = Offset.Zero
+                                        }
+                                    },
+                                    onTap = { offset ->
+                                        if (isSignedIn) {
                                             val xf = (offset.x / size.width.toFloat()).coerceIn(0.05f, 0.72f)
                                             val yf = (offset.y / size.height.toFloat()).coerceIn(0.05f, 0.85f)
                                             pendingNoteCoords = xf to yf
                                         }
                                     }
-                                } else {
-                                    Modifier
-                                }
-                            )
+                                )
+                            }
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             when {
@@ -234,14 +420,14 @@ fun PdfWorkspace(
                                             Text(
                                                 text = currentPage.heading,
                                                 style = MaterialTheme.typography.titleLarge,
-                                                color = Color(0xFF171C26),
+                                                color = InkSlate,
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }
                                         Text(
                                             text = currentPage.body.ifBlank { "Blank PDF page" },
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = Color(0xFF2A303D)
+                                            color = InkMuted
                                         )
                                     }
                                 }
@@ -281,14 +467,22 @@ fun PdfWorkspace(
                                                 fontWeight = FontWeight.Bold
                                             )
                                             if (isSignedIn) {
-                                                Icon(
-                                                    imageVector = Icons.Outlined.Close,
-                                                    contentDescription = "Remove note",
-                                                    tint = Color.White,
+                                                Box(
                                                     modifier = Modifier
-                                                        .size(14.dp)
-                                                        .clickable { onRemoveAnnotation(ann.id) }
-                                                )
+                                                        .minimumInteractiveComponentSize()
+                                                        .clickable(
+                                                            role = Role.Button,
+                                                            onClickLabel = "Remove note ${ann.text}"
+                                                        ) { onRemoveAnnotation(ann.id) },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.Close,
+                                                        contentDescription = "Remove note ${ann.text}",
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -401,21 +595,34 @@ fun PdfWorkspace(
                         placeholder = { Text("e.g. Approved • Review Section 2") },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        listOf("#2347D5", "#C84B31", "#1E7E5C", "#D97706").forEach { hex ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            Triple("#2347D5", DocxCobalt, "Cobalt stamp color"),
+                            Triple("#C84B31", PdfTerracotta, "Terracotta stamp color"),
+                            Triple("#1E7E5C", TxtSage, "Sage stamp color"),
+                            Triple("#D97706", PptxSaffron, "Saffron stamp color")
+                        ).forEach { (hex, swatchColor, label) ->
                             val selected = noteColorHex == hex
                             Box(
                                 modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(android.graphics.Color.parseColor(hex)))
-                                    .border(
-                                        width = if (selected) 2.5.dp else 0.dp,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable { noteColorHex = hex }
-                            )
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .semantics { contentDescription = label }
+                                    .clickable(role = Role.RadioButton) { noteColorHex = hex },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(swatchColor)
+                                        .border(
+                                            width = if (selected) 2.5.dp else 0.dp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            shape = RoundedCornerShape(8.dp)
+                                        )
+                                )
+                            }
                         }
                     }
                 }
@@ -438,5 +645,91 @@ fun PdfWorkspace(
                 }
             }
         )
+    }
+
+    if (showPageGridSheet) {
+        ModalBottomSheet(onDismissRequest = { showPageGridSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Jump to Page (${pages.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 138.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                ) {
+                    itemsIndexed(pages) { index, page ->
+                        val isActive = index == safeIndex
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(
+                                width = if (isActive) 2.5.dp else 1.dp,
+                                color = if (isActive) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(132.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    showPageGridSheet = false
+                                    onSelectPage(index)
+                                }
+                                .testTag("pdf_grid_page_$index")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = "Page ${index + 1}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = page.heading.ifBlank { "Untitled page" },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = page.body.ifBlank { "No extracted text" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (page.annotations.isNotEmpty()) {
+                                    Text(
+                                        text = "${page.annotations.size} stamp(s)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
     }
 }

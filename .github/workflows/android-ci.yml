@@ -26,6 +26,14 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Setup Android SDK (API 36)
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses & install API 36
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -36,8 +44,36 @@ jobs:
             base64 -d debug.keystore.base64 > debug.keystore
           fi
 
+      - name: Verify Firebase configuration
+        run: |
+          python3 -c '
+          import json, re, xml.etree.ElementTree as ET
+          gradle = open("app/build.gradle.kts").read()
+          app_id = re.search(r"applicationId\s*=\s*\"([^\"]+)\"", gradle).group(1)
+          gs = json.load(open("app/google-services.json"))
+          pkgs = [c["client_info"]["android_client_info"]["package_name"] for c in gs["client"]]
+          assert app_id in pkgs, f"applicationId {app_id} missing in app/google-services.json: {pkgs}"
+          tree = ET.parse("app/src/main/res/values/firebase_applet_config.xml")
+          db_ids = [el.text for el in tree.findall(".//string[@name=\"firestore_database_id\"]")]
+          assert db_ids and db_ids[0].strip(), "firestore_database_id missing in firebase_applet_config.xml"
+          print(f"Verified Firebase config for {app_id} (db={db_ids[0]})")
+          '
+
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Run Android Lint
+        run: ./gradlew lintDebug --no-daemon
+
+      - name: Upload Lint report (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FolioDocs-lint-report
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+          retention-days: 14
 
       - name: Build Debug APK
         run: ./gradlew assembleDebug --no-daemon
@@ -55,15 +91,20 @@ jobs:
         if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::RELEASE_KEYSTORE_BASE64 is set, but STORE_PASSWORD or KEY_PASSWORD secret is missing or empty."
+            exit 1
+          fi
+          trap 'rm -f "$KEYSTORE_PATH"' EXIT
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
           ./gradlew assembleRelease bundleRelease --no-daemon
-          rm -f my-upload-key.jks
 
       - name: Upload Signed Release artifacts
-        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+        if: ${{ success() && secrets.RELEASE_KEYSTORE_BASE64 != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: FolioDocs-release-artifacts
@@ -82,3 +123,34 @@ jobs:
             app/build/outputs/bundle/release/*.aab
           fail_on_unmatched_files: false
           generate_release_notes: true
+
+  firestore-rules-test:
+    name: Firestore Security Rules Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up JDK 21 (for Firestore Emulator)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Firebase CLI and rules test dependencies
+        run: |
+          npm install --prefix /tmp/firestore-test --no-save firebase-tools @firebase/rules-unit-testing
+
+      - name: Run Firestore emulator security-rule tests
+        env:
+          NODE_PATH: /tmp/firestore-test/node_modules
+          GCP_PROJECT: demo-no-project
+          FIRESTORE_EMULATOR_HOST: 127.0.0.1:8085
+        run: |
+          /tmp/firestore-test/node_modules/.bin/firebase emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"

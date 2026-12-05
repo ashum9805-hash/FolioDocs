@@ -1,5 +1,6 @@
 package com.example.engine
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -47,8 +48,20 @@ class LocalFileVault(private val context: Context) {
                 val fileType = DocFileType.fromFileName(displayName, mimeType)
                 val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Imported Document" }
 
-                val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Could not open selected file.")
+                val rawBytes = resolver.openInputStream(uri)?.use { stream ->
+                    val maxBytes = 50_000_000
+                    val buffer = ByteArray(8192)
+                    val out = java.io.ByteArrayOutputStream()
+                    var total = 0
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read == -1) break
+                        total += read
+                        require(total <= maxBytes) { "File exceeds the 50 MB limit." }
+                        out.write(buffer, 0, read)
+                    }
+                    out.toByteArray()
+                } ?: error("Could not open selected file.")
 
                 val targetFile = getLocalFile(docId, fileType)
                 FileOutputStream(targetFile).use { it.write(rawBytes) }
@@ -122,6 +135,35 @@ class LocalFileVault(private val context: Context) {
         file
     }
 
+    suspend fun writeLocalRawBytes(
+        docId: String,
+        fileType: DocFileType,
+        bytes: ByteArray
+    ): File = withContext(Dispatchers.IO) {
+        val file = getLocalFile(docId, fileType)
+        val tempFile = File(docsDir, "$docId.tmp.${fileType.extension}")
+        FileOutputStream(tempFile).use { it.write(bytes) }
+        if (file.exists()) file.delete()
+        if (!tempFile.renameTo(file)) {
+            tempFile.copyTo(file, overwrite = true)
+            tempFile.delete()
+        }
+        file
+    }
+
+    suspend fun readLocalRawBytesIfWithinLimit(
+        docId: String,
+        fileType: DocFileType,
+        maxBytes: Long
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        val file = getLocalFile(docId, fileType)
+        if (!file.exists() || file.length() <= 0L || file.length() > maxBytes) {
+            null
+        } else {
+            file.readBytes()
+        }
+    }
+
     suspend fun exportToUri(
         docId: String,
         fileType: DocFileType,
@@ -149,6 +191,12 @@ class LocalFileVault(private val context: Context) {
             val sourceFile = ensureLocalFileMaterialized(docId, fileType, contentJson)
             val safeTitle = title.replace(Regex("[^a-zA-Z0-9_\\- ]"), "").trim().ifBlank { "Document" }
             val exportDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
+            val cutoffMs = System.currentTimeMillis() - 60L * 60L * 1000L
+            exportDir.listFiles()?.forEach { existing ->
+                if (existing.lastModified() < cutoffMs) {
+                    existing.delete()
+                }
+            }
             val shareFile = File(exportDir, "$safeTitle.${fileType.extension}")
             sourceFile.copyTo(shareFile, overwrite = true)
 
@@ -161,6 +209,7 @@ class LocalFileVault(private val context: Context) {
                 type = fileType.mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, safeTitle)
+                clipData = ClipData.newRawUri(safeTitle, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             Result.success(Intent.createChooser(intent, "Share $safeTitle.${fileType.extension}"))

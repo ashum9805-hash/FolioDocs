@@ -9,21 +9,26 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -35,6 +40,7 @@ import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.PersonOutline
@@ -73,11 +79,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.UserUiPreferences
@@ -100,7 +108,7 @@ import com.example.viewmodel.DashboardFilter
 import com.example.viewmodel.DashboardSummary
 import com.example.viewmodel.UiState
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     isSignedIn: Boolean,
@@ -354,34 +362,75 @@ fun DashboardScreen(
                         .testTag("dashboard_search_input")
                 )
 
-                // Quick Create & Device Import Studio Bar
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onImportFromDevice,
-                        enabled = !isBusy,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .weight(1.25f)
-                            .height(48.dp)
-                            .testTag("import_device_button")
-                    ) {
-                        Icon(
-                            Icons.Outlined.FolderOpen,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Open File", maxLines = 1)
-                    }
-                    DocFileType.entries.forEach { type ->
-                        QuickFormatCreateButton(
-                            fileType = type,
-                            onClick = { openCreateWith(type) },
-                            modifier = Modifier.weight(0.68f).height(48.dp)
-                        )
+                // Quick Create & Device Import Studio Bar (responsive for narrow screens & large text)
+                val fontScale = LocalDensity.current.fontScale
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val stackRows = maxWidth < 360.dp || fontScale > 1.25f
+                    if (!stackRows) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onImportFromDevice,
+                                enabled = !isBusy,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1.25f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("import_device_button")
+                            ) {
+                                Icon(
+                                    Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open File", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            DocFileType.entries.forEach { type ->
+                                QuickFormatCreateButton(
+                                    fileType = type,
+                                    onClick = { openCreateWith(type) },
+                                    modifier = Modifier.weight(0.68f).defaultMinSize(minHeight = 48.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onImportFromDevice,
+                                enabled = !isBusy,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("import_device_button")
+                            ) {
+                                Icon(
+                                    Icons.Outlined.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open File from Device")
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                DocFileType.entries.forEach { type ->
+                                    QuickFormatCreateButton(
+                                        fileType = type,
+                                        onClick = { openCreateWith(type) },
+                                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -416,12 +465,39 @@ fun DashboardScreen(
                         modifier = Modifier.fillMaxSize().padding(24.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = dashboardState.message,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.error,
-                            textAlign = TextAlign.Center
-                        )
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.08f)
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                            modifier = Modifier.widthIn(max = 460.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ErrorOutline,
+                                    contentDescription = "Error",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Text(
+                                    text = "Unable to load documents",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.error,
+                                    textAlign = TextAlign.Center
+                                )
+                                Text(
+                                    text = dashboardState.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
                     }
                 }
                 is UiState.Success -> {
@@ -469,6 +545,10 @@ fun DashboardScreen(
                             },
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                         )
+                    } else if (!isOnline) {
+                        OfflineNoticeBanner(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
                     }
 
                     if (data.allItems.isNotEmpty()) {
@@ -481,6 +561,7 @@ fun DashboardScreen(
                     if (data.filteredItems.isEmpty()) {
                         EmptyVaultView(
                             isFiltered = data.allItems.isNotEmpty(),
+                            selectedFolder = selectedFolder,
                             onImport = onImportFromDevice,
                             onCreateNew = { openCreateWith(DocFileType.DOCX) }
                         )
@@ -693,7 +774,9 @@ private fun QuickFormatCreateButton(
         border = BorderStroke(1.dp, accent.copy(alpha = 0.25f))
     ) {
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -707,7 +790,9 @@ private fun QuickFormatCreateButton(
                 text = "+${fileType.label}",
                 style = MaterialTheme.typography.labelSmall,
                 color = accent,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -749,6 +834,39 @@ private fun GuestBrowseBanner(
 }
 
 @Composable
+private fun OfflineNoticeBanner(
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.CloudOff,
+                contentDescription = "Offline mode",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "Offline mode • Cached documents stay editable and queue automatically for sync.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun DashboardMetricsStrip(
     summary: DashboardSummary,
     modifier: Modifier = Modifier
@@ -758,12 +876,12 @@ private fun DashboardMetricsStrip(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = "${summary.totalCount} docs • ${summary.offlineReadyCount} offline-ready",
@@ -779,15 +897,18 @@ private fun DashboardMetricsStrip(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EmptyVaultView(
     isFiltered: Boolean,
+    selectedFolder: String,
     onImport: () -> Unit,
     onCreateNew: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 28.dp, vertical = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
@@ -796,6 +917,7 @@ private fun EmptyVaultView(
             painter = painterResource(id = R.drawable.img_empty_vault),
             contentDescription = "Empty document folio",
             modifier = Modifier
+                .widthIn(max = 320.dp)
                 .fillMaxWidth(0.75f)
                 .height(170.dp)
                 .clip(RoundedCornerShape(20.dp)),
@@ -803,14 +925,18 @@ private fun EmptyVaultView(
         )
         Spacer(Modifier.height(18.dp))
         Text(
-            text = if (isFiltered) "No matching documents" else stringResource(R.string.empty_vault_title),
+            text = when {
+                isFiltered && selectedFolder != "All Folders" -> "No documents in \"$selectedFolder\""
+                isFiltered -> "No matching documents"
+                else -> stringResource(R.string.empty_vault_title)
+            },
             style = MaterialTheme.typography.headlineSmall,
             textAlign = TextAlign.Center
         )
         Spacer(Modifier.height(6.dp))
         Text(
             text = if (isFiltered) {
-                "Try clearing your search or selecting a different format filter."
+                "Try clearing your search, switching folders, or selecting a different format filter."
             } else {
                 stringResource(R.string.empty_vault_subtitle)
             },
@@ -820,13 +946,22 @@ private fun EmptyVaultView(
         )
         if (!isFiltered) {
             Spacer(Modifier.height(18.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(onClick = onImport, modifier = Modifier.height(48.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onImport,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                ) {
                     Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.action_import_device))
                 }
-                Button(onClick = onCreateNew, modifier = Modifier.height(48.dp)) {
+                Button(
+                    onClick = onCreateNew,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                ) {
                     Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.action_new_document))

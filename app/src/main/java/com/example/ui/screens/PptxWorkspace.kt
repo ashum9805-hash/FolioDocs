@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,11 +15,16 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,29 +35,48 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Slideshow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.DocumentPayload
 import com.example.model.PptxSlide
 import com.example.model.SlideTheme
+import com.example.ui.components.DocumentSearchBar
+import com.example.ui.components.PptxSlideshowDialog
 import com.example.ui.theme.NewsreaderFontFamily
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PptxWorkspace(
     content: DocumentPayload.PptxContent,
@@ -70,13 +95,131 @@ fun PptxWorkspace(
     val currentSlide = slides.getOrNull(safeIndex) ?: PptxSlide(title = "Slide 1")
     val slideTheme = SlideTheme.fromId(currentSlide.themeId)
 
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeMatchIndex by remember { mutableIntStateOf(0) }
+    var showSlideGridSheet by remember { mutableStateOf(false) }
+    var showSlideshow by remember { mutableStateOf(false) }
+
+    val thumbRowState = rememberLazyListState()
+
+    val matchingSlideIndices = remember(slides, searchQuery) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            emptyList()
+        } else {
+            slides.mapIndexedNotNull { index, slide ->
+                val matches = slide.title.contains(trimmed, ignoreCase = true) ||
+                    slide.bullets.any { it.contains(trimmed, ignoreCase = true) } ||
+                    slide.notes.contains(trimmed, ignoreCase = true)
+                if (matches) index else null
+            }
+        }
+    }
+
+    LaunchedEffect(matchingSlideIndices) {
+        activeMatchIndex = 0
+        val first = matchingSlideIndices.firstOrNull()
+        if (first != null && first != safeIndex) {
+            onSelectSlide(first)
+        }
+    }
+
+    LaunchedEffect(safeIndex) {
+        if (slides.isNotEmpty()) {
+            thumbRowState.animateScrollToItem(safeIndex)
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Deck Controls Bar (Slides count, Search, Grid Jump, Present)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Slide ${safeIndex + 1} / ${slides.size}",
+                style = MaterialTheme.typography.titleSmall
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(
+                    onClick = { showSearch = !showSearch },
+                    modifier = Modifier.testTag("pptx_search_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = "Search slides",
+                        tint = if (showSearch) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                IconButton(
+                    onClick = { showSlideGridSheet = true },
+                    modifier = Modifier.testTag("pptx_slide_grid_button")
+                ) {
+                    Icon(Icons.Outlined.GridView, "Slide thumbnail grid")
+                }
+                FilledTonalButton(
+                    onClick = { showSlideshow = true },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.testTag("pptx_present_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Slideshow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Present")
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = showSearch) {
+            val activeSlide = matchingSlideIndices.getOrNull(activeMatchIndex)
+            DocumentSearchBar(
+                query = searchQuery,
+                onQueryChange = { searchQuery = it },
+                matchCount = matchingSlideIndices.size,
+                activeMatchIndex = activeMatchIndex,
+                onPreviousMatch = {
+                    if (matchingSlideIndices.isNotEmpty()) {
+                        activeMatchIndex = if (activeMatchIndex <= 0) {
+                            matchingSlideIndices.lastIndex
+                        } else {
+                            activeMatchIndex - 1
+                        }
+                        onSelectSlide(matchingSlideIndices[activeMatchIndex])
+                    }
+                },
+                onNextMatch = {
+                    if (matchingSlideIndices.isNotEmpty()) {
+                        activeMatchIndex = (activeMatchIndex + 1) % matchingSlideIndices.size
+                        onSelectSlide(matchingSlideIndices[activeMatchIndex])
+                    }
+                },
+                onClose = {
+                    showSearch = false
+                    searchQuery = ""
+                },
+                placeholder = "Search slides & notes…",
+                matchLabel = if (matchingSlideIndices.isEmpty() || activeSlide == null) {
+                    null
+                } else {
+                    "Match ${activeMatchIndex + 1} of ${matchingSlideIndices.size} • Slide ${activeSlide + 1}"
+                }
+            )
+        }
         // 16:9 Live Slide Canvas
         Card(
             modifier = Modifier
@@ -176,6 +319,7 @@ fun PptxWorkspace(
         }
 
         LazyRow(
+            state = thumbRowState,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -266,23 +410,36 @@ fun PptxWorkspace(
             // Slide Theme Swatches
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text("Theme:", style = MaterialTheme.typography.labelLarge)
                 SlideTheme.entries.forEach { theme ->
-                    val selected = theme.id == slideTheme.id
+                    val isThemeSelected = theme.id == slideTheme.id
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(34.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(Color(theme.bgHex))
-                            .border(
-                                width = if (selected) 3.dp else 1.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                shape = CircleShape
-                            )
-                            .clickable { onUpdateSlide(null, null, null, theme.id) }
-                    )
+                            .clickable(role = Role.RadioButton) {
+                                onUpdateSlide(null, null, null, theme.id)
+                            }
+                            .semantics {
+                                contentDescription = "${theme.label} slide theme"
+                                selected = isThemeSelected
+                            }
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(Color(theme.bgHex))
+                                .border(
+                                    width = if (isThemeSelected) 3.dp else 1.dp,
+                                    color = if (isThemeSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    shape = CircleShape
+                                )
+                        )
+                    }
                 }
             }
 
@@ -332,5 +489,101 @@ fun PptxWorkspace(
         }
 
         Spacer(Modifier.height(32.dp))
+    }
+
+    if (showSlideGridSheet) {
+        ModalBottomSheet(onDismissRequest = { showSlideGridSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Jump to Slide (${slides.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 148.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(340.dp)
+                ) {
+                    itemsIndexed(slides) { index, slide ->
+                        val active = index == safeIndex
+                        val t = SlideTheme.fromId(slide.themeId)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(t.bgHex),
+                            border = BorderStroke(
+                                width = if (active) 2.5.dp else 1.dp,
+                                color = if (active) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outlineVariant
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(16f / 10f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    showSlideGridSheet = false
+                                    onSelectSlide(index)
+                                }
+                                .testTag("pptx_grid_slide_$index")
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = slide.title.ifBlank { "Slide ${index + 1}" },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color(t.textHex),
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val firstBullet = slide.bullets.firstOrNull { it.isNotBlank() }
+                                    if (!firstBullet.isNullOrBlank()) {
+                                        Text(
+                                            text = "• $firstBullet",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color(t.textHex).copy(alpha = 0.78f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "#${index + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(t.accentHex),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    if (showSlideshow) {
+        PptxSlideshowDialog(
+            slides = slides,
+            initialSlideIndex = safeIndex,
+            onExit = { currentSlideIdx ->
+                showSlideshow = false
+                onSelectSlide(currentSlideIdx)
+            }
+        )
     }
 }

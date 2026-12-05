@@ -351,7 +351,12 @@ class DashboardViewModel(
 
     fun shareDocument(item: DocumentListItem) {
         viewModelScope.launch {
-            val doc = item.document
+            val baseDoc = item.document
+            val doc = if (!currentUserId.isNullOrBlank()) {
+                repository.hydrateDocumentForWorkspace(baseDoc).getOrElse { baseDoc }
+            } else {
+                baseDoc
+            }
             val result = repository.fileVault.createShareIntent(
                 docId = doc.id,
                 title = doc.title,
@@ -370,14 +375,19 @@ class DashboardViewModel(
 
     fun exportDocumentToUri(doc: FolioDocument, destinationUri: Uri) {
         viewModelScope.launch {
+            val hydrated = if (!currentUserId.isNullOrBlank()) {
+                repository.hydrateDocumentForWorkspace(doc).getOrElse { doc }
+            } else {
+                doc
+            }
             val result = repository.fileVault.exportToUri(
-                docId = doc.id,
-                fileType = doc.resolvedType(),
-                contentJson = doc.contentJson,
+                docId = hydrated.id,
+                fileType = hydrated.resolvedType(),
+                contentJson = hydrated.contentJson,
                 destinationUri = destinationUri
             )
             result.onSuccess {
-                _events.emit(DashboardEvent.ShowMessage("Saved ${doc.title}.${doc.extension} to device"))
+                _events.emit(DashboardEvent.ShowMessage("Saved ${hydrated.title}.${hydrated.extension} to device"))
             }.onFailure { err ->
                 _events.emit(
                     DashboardEvent.ShowMessage(err.localizedMessage ?: "Export failed")

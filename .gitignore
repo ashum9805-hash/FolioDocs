@@ -16,5 +16,9 @@
 local.properties
 .env
 debug.keystore
+*.jks
+*.keystore
+*.p12
+!debug.keystore.base64
 *-debug.log
 

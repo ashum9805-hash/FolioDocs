@@ -79,6 +79,8 @@ data class FolioDocument(
     val pinned: Boolean = false,
     val offlineAvailable: Boolean = true,
     val sourceUriString: String? = null,
+    val payloadChunkCount: Int = 0,
+    val binaryChunkCount: Int = 0,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -98,6 +100,8 @@ data class FolioDocument(
             "pinned" to pinned,
             "offlineAvailable" to offlineAvailable,
             "sourceUriString" to sourceUriString?.take(1000),
+            "payloadChunkCount" to payloadChunkCount.coerceIn(0, 50),
+            "binaryChunkCount" to binaryChunkCount.coerceIn(0, 50),
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )

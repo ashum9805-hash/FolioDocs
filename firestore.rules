@@ -33,8 +33,27 @@ service cloud.firestore {
              data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 50000000 &&
              data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 500 &&
              data.pinned is bool &&
-             data.offlineAvailable is bool &&
-             (!('sourceUriString' in data) || (data.sourceUriString is string && data.sourceUriString.size() <= 1000));
+              data.offlineAvailable is bool &&
+              (!('sourceUriString' in data) || (data.sourceUriString is string && data.sourceUriString.size() <= 1000)) &&
+              (!('payloadChunkCount' in data) || (data.payloadChunkCount is int && data.payloadChunkCount >= 0 && data.payloadChunkCount <= 50)) &&
+              (!('binaryChunkCount' in data) || (data.binaryChunkCount is int && data.binaryChunkCount >= 0 && data.binaryChunkCount <= 50));
+    }
+
+    function isValidChunk(data, uid, docId) {
+      return data.keys().hasAll([
+               'userId', 'docId', 'kind', 'index', 'totalChunks', 'data', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'userId', 'docId', 'kind', 'index', 'totalChunks', 'data', 'updatedAt'
+             ]) &&
+             data.userId is string && data.userId == uid &&
+             data.docId is string && data.docId == docId &&
+             data.kind is string && data.kind in ['payload', 'binary'] &&
+             data.index is int && data.index >= 0 && data.index < 50 &&
+             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 50 &&
+             data.index < data.totalChunks &&
+             data.data is string && data.data.size() >= 1 && data.data.size() <= 650000 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
     match /users/{userId}/documents/{docId} {
@@ -55,7 +74,8 @@ service cloud.firestore {
                        incoming().keys().hasOnly([
                          'userId', 'title', 'fileType', 'extension', 'folderName',
                          'summary', 'contentJson', 'sizeBytes', 'pageCount',
-                         'pinned', 'offlineAvailable', 'sourceUriString', 'createdAt', 'updatedAt'
+                         'pinned', 'offlineAvailable', 'sourceUriString',
+                         'payloadChunkCount', 'binaryChunkCount', 'createdAt', 'updatedAt'
                        ]) &&
                        incoming().createdAt is timestamp &&
                        incoming().createdAt <= request.time &&
@@ -69,13 +89,16 @@ service cloud.firestore {
                        isValidId(docId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
+                       'updatedAt' in incoming().diff(existing()).affectedKeys() &&
                        incoming().updatedAt is timestamp &&
+                       incoming().updatedAt >= existing().updatedAt &&
                        incoming().updatedAt <= request.time &&
                        (
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'title', 'fileType', 'extension', 'folderName', 'summary',
                            'contentJson', 'sizeBytes', 'pageCount', 'pinned',
-                           'offlineAvailable', 'sourceUriString', 'updatedAt'
+                           'offlineAvailable', 'sourceUriString',
+                           'payloadChunkCount', 'binaryChunkCount', 'updatedAt'
                          ]) ||
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'pinned', 'folderName', 'offlineAvailable', 'updatedAt'
@@ -83,6 +106,27 @@ service cloud.firestore {
                        );
 
       allow delete: if isSignedIn() && request.auth.uid == userId && isValidId(docId);
+
+      match /chunks/{chunkId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId && isValidId(docId);
+
+        allow create: if isSignedIn() &&
+                         request.auth.uid == userId &&
+                         isValidId(docId) &&
+                         isValidId(chunkId) &&
+                         isValidChunk(incoming(), userId, docId);
+
+        allow update: if isSignedIn() &&
+                         request.auth.uid == userId &&
+                         isValidId(docId) &&
+                         isValidId(chunkId) &&
+                         isValidChunk(incoming(), userId, docId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().docId == existing().docId &&
+                         incoming().updatedAt >= existing().updatedAt;
+
+        allow delete: if isSignedIn() && request.auth.uid == userId && isValidId(docId) && isValidId(chunkId);
+      }
     }
   }
 }

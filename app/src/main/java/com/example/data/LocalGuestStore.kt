@@ -39,10 +39,12 @@ class LocalGuestStore(
         }
     }
 
+    fun getDocument(docId: String): FolioDocument? = _docs.value.firstOrNull { it.id == docId }
+
     suspend fun importFromUri(uri: Uri): Result<FolioDocument> = withContext(Dispatchers.IO) {
         val docId = "doc_" + UUID.randomUUID().toString().replace("-", "").take(16)
         fileVault.importFromUri(uri, docId).map { imported ->
-            val contentJson = DocumentContentSerializer.serialize(imported.payload).take(450_000)
+            val contentJson = DocumentContentSerializer.serialize(imported.payload)
             val summary = DocumentContentSerializer.computeSummary(imported.payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(imported.payload).coerceIn(1L, 500L)
             val now = Timestamp.now()

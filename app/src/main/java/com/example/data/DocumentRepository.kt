@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import android.net.Uri
 import com.example.R
+import com.example.engine.CloudBlobChunker
 import com.example.engine.DocumentContentSerializer
 import com.example.engine.LocalFileVault
 import com.example.model.DocFileType
@@ -20,9 +21,11 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.PersistentCacheSettings
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.firestoreSettings
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
@@ -30,6 +33,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
@@ -57,6 +61,12 @@ class DocumentRepository(
         },
         fileVault = LocalFileVault(context.applicationContext),
         networkMonitor = NetworkMonitor(context.applicationContext)
+    )
+
+    private data class PreparedCloudState(
+        val inlineContentJson: String,
+        val payloadChunkCount: Int,
+        val binaryChunkCount: Int
     )
 
     private fun requireUserId(): String {
@@ -131,6 +141,96 @@ class DocumentRepository(
         }
     }
 
+    suspend fun hydrateDocumentForWorkspace(doc: FolioDocument): Result<FolioDocument> {
+        val fileType = doc.resolvedType()
+        val needsPayload = doc.payloadChunkCount > 0 && doc.contentJson.isBlank()
+        val needsBinary = doc.binaryChunkCount > 0 && !fileVault.hasLocalFile(doc.id, fileType)
+        if (!needsPayload && !needsBinary) {
+            return Result.success(doc)
+        }
+        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: return Result.success(doc)
+        if (doc.userId.isNotBlank() && doc.userId != uid) {
+            return Result.failure(IllegalStateException("Signed-in user does not own this document."))
+        }
+        val chunksPath = "users/$uid/documents/${doc.id}/chunks"
+        return try {
+            val chunksCol = db.collection("users").document(uid)
+                .collection("documents").document(doc.id)
+                .collection("chunks")
+
+            val snap = if (networkMonitor.isCurrentlyOnline()) {
+                withTimeoutOrNull(15_000L) { chunksCol.get().await() }
+                    ?: chunksCol.get(Source.CACHE).await()
+            } else {
+                chunksCol.get(Source.CACHE).await()
+            }
+
+            var resolvedContentJson = doc.contentJson
+            if (needsPayload) {
+                val payloadChunks = snap.documents
+                    .filter { it.getString("kind") == "payload" }
+                    .mapNotNull { chunkDoc ->
+                        val idx = chunkDoc.getLong("index")?.toInt()
+                        val data = chunkDoc.getString("data")
+                        if (idx != null && !data.isNullOrEmpty()) idx to data else null
+                    }
+                    .sortedBy { it.first }
+
+                val expectedIndices = (0 until doc.payloadChunkCount).toList()
+                val actualIndices = payloadChunks.map { it.first }
+                if (actualIndices.size < doc.payloadChunkCount || !actualIndices.containsAll(expectedIndices)) {
+                    return Result.failure(
+                        IllegalStateException("Cloud chunks are incomplete. Connect to the internet to sync this document.")
+                    )
+                }
+                val orderedPayloadStrings = payloadChunks
+                    .filter { it.first in 0 until doc.payloadChunkCount }
+                    .map { it.second }
+                resolvedContentJson = withContext(Dispatchers.IO) {
+                    CloudBlobChunker.reassembleAndDecompressText(orderedPayloadStrings)
+                }
+            }
+
+            if (needsBinary) {
+                val binaryChunks = snap.documents
+                    .filter { it.getString("kind") == "binary" }
+                    .mapNotNull { chunkDoc ->
+                        val idx = chunkDoc.getLong("index")?.toInt()
+                        val data = chunkDoc.getString("data")
+                        if (idx != null && !data.isNullOrEmpty()) idx to data else null
+                    }
+                    .sortedBy { it.first }
+
+                val expectedIndices = (0 until doc.binaryChunkCount).toList()
+                val actualIndices = binaryChunks.map { it.first }
+                if (actualIndices.size >= doc.binaryChunkCount && actualIndices.containsAll(expectedIndices)) {
+                    val orderedBinaryStrings = binaryChunks
+                        .filter { it.first in 0 until doc.binaryChunkCount }
+                        .map { it.second }
+                    val rawBytes = withContext(Dispatchers.IO) {
+                        CloudBlobChunker.reassembleAndDecompress(orderedBinaryStrings)
+                    }
+                    if (rawBytes.isNotEmpty()) {
+                        fileVault.writeLocalRawBytes(doc.id, fileType, rawBytes)
+                    }
+                }
+            }
+
+            fileVault.ensureLocalFileMaterialized(
+                docId = doc.id,
+                fileType = fileType,
+                contentJson = resolvedContentJson
+            )
+            Result.success(doc.copy(contentJson = resolvedContentJson))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, chunksPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun createDocument(
         title: String,
         fileType: DocFileType,
@@ -143,14 +243,21 @@ class DocumentRepository(
             val cleanTitle = title.trim().take(160).ifBlank { "Untitled ${fileType.label}" }
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
             val payload = DocumentContentSerializer.createStarterPayload(fileType, cleanTitle)
-            val contentJson = DocumentContentSerializer.serialize(payload).take(450_000)
+            val fullContentJson = DocumentContentSerializer.serialize(payload)
             val summary = DocumentContentSerializer.computeSummary(payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(payload).coerceIn(1L, 500L)
 
             val localFile = fileVault.writeLocalDocument(docId, fileType, payload).getOrThrow()
             val sizeBytes = localFile.length().coerceIn(0L, 50_000_000L)
 
-            val folioDoc = FolioDocument(
+            val cloudState = prepareAndUploadChunks(
+                uid = uid,
+                docId = docId,
+                fileType = fileType,
+                fullContentJson = fullContentJson
+            )
+
+            val firestoreDoc = FolioDocument(
                 id = docId,
                 userId = uid,
                 title = cleanTitle,
@@ -158,26 +265,28 @@ class DocumentRepository(
                 extension = fileType.extension,
                 folderName = cleanFolder,
                 summary = summary,
-                contentJson = contentJson,
+                contentJson = cloudState.inlineContentJson,
                 sizeBytes = sizeBytes,
                 pageCount = pageCount,
                 pinned = false,
                 offlineAvailable = true,
-                sourceUriString = null
+                sourceUriString = null,
+                payloadChunkCount = cloudState.payloadChunkCount,
+                binaryChunkCount = cloudState.binaryChunkCount
             )
 
             val docRef = db.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
 
-            val task = docRef.set(folioDoc.toCreateMap())
+            val task = docRef.set(firestoreDoc.toCreateMap())
             task.addOnFailureListener { err ->
                 handleFirestoreError(err, OperationType.CREATE, docPath)
             }
             if (networkMonitor.isCurrentlyOnline()) {
                 withTimeoutOrNull(2500L) { task.await() }
             }
-            Result.success(folioDoc)
+            Result.success(firestoreDoc.copy(contentJson = fullContentJson))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -192,11 +301,18 @@ class DocumentRepository(
         return try {
             val uid = requireUserId()
             val imported = fileVault.importFromUri(uri, docId).getOrThrow()
-            val contentJson = DocumentContentSerializer.serialize(imported.payload).take(450_000)
+            val fullContentJson = DocumentContentSerializer.serialize(imported.payload)
             val summary = DocumentContentSerializer.computeSummary(imported.payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(imported.payload).coerceIn(1L, 500L)
 
-            val folioDoc = FolioDocument(
+            val cloudState = prepareAndUploadChunks(
+                uid = uid,
+                docId = docId,
+                fileType = imported.fileType,
+                fullContentJson = fullContentJson
+            )
+
+            val firestoreDoc = FolioDocument(
                 id = docId,
                 userId = uid,
                 title = imported.title.take(160).ifBlank { "Imported Document" },
@@ -204,26 +320,28 @@ class DocumentRepository(
                 extension = imported.fileType.extension,
                 folderName = folderName.take(40),
                 summary = summary,
-                contentJson = contentJson,
+                contentJson = cloudState.inlineContentJson,
                 sizeBytes = imported.sizeBytes.coerceIn(0L, 50_000_000L),
                 pageCount = pageCount,
                 pinned = false,
                 offlineAvailable = true,
-                sourceUriString = uri.toString().take(1000)
+                sourceUriString = uri.toString().take(1000),
+                payloadChunkCount = cloudState.payloadChunkCount,
+                binaryChunkCount = cloudState.binaryChunkCount
             )
 
             val docRef = db.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
 
-            val task = docRef.set(folioDoc.toCreateMap())
+            val task = docRef.set(firestoreDoc.toCreateMap())
             task.addOnFailureListener { err ->
                 handleFirestoreError(err, OperationType.CREATE, docPath)
             }
             if (networkMonitor.isCurrentlyOnline()) {
                 withTimeoutOrNull(2500L) { task.await() }
             }
-            Result.success(folioDoc)
+            Result.success(firestoreDoc.copy(contentJson = fullContentJson))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -238,7 +356,18 @@ class DocumentRepository(
         docs.forEach { doc ->
             val docPath = "users/$uid/documents/${doc.id}"
             try {
-                val migrated = doc.copy(userId = uid)
+                val cloudState = prepareAndUploadChunks(
+                    uid = uid,
+                    docId = doc.id,
+                    fileType = doc.resolvedType(),
+                    fullContentJson = doc.contentJson
+                )
+                val migrated = doc.copy(
+                    userId = uid,
+                    contentJson = cloudState.inlineContentJson,
+                    payloadChunkCount = cloudState.payloadChunkCount,
+                    binaryChunkCount = cloudState.binaryChunkCount
+                )
                 val docRef = db.collection("users").document(uid)
                     .collection("documents").document(doc.id)
                 val task = docRef.set(migrated.toCreateMap())
@@ -273,7 +402,7 @@ class DocumentRepository(
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
 
             val localFile = fileVault.writeLocalDocument(docId, fileType, payload).getOrThrow()
-            val contentJson = DocumentContentSerializer.serialize(payload).take(450_000)
+            val fullContentJson = DocumentContentSerializer.serialize(payload)
             val summary = DocumentContentSerializer.computeSummary(payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(payload).coerceIn(1L, 500L)
             val sizeBytes = localFile.length().coerceIn(0L, 50_000_000L)
@@ -282,7 +411,24 @@ class DocumentRepository(
                 .collection("documents").document(docId)
             docPath = docRef.path
 
-            val existingSnap = withTimeoutOrNull(1500L) { docRef.get().await() }
+            val existingSnap = if (networkMonitor.isCurrentlyOnline()) {
+                withTimeoutOrNull(1500L) { docRef.get().await() }
+            } else {
+                withTimeoutOrNull(1000L) { docRef.get(Source.CACHE).await() }
+            }
+
+            val prevPayloadChunks = (existingSnap?.getLong("payloadChunkCount") ?: 0L).toInt()
+            val prevBinaryChunks = (existingSnap?.getLong("binaryChunkCount") ?: 0L).toInt()
+
+            val cloudState = prepareAndUploadChunks(
+                uid = uid,
+                docId = docId,
+                fileType = fileType,
+                fullContentJson = fullContentJson,
+                previousPayloadChunkCount = prevPayloadChunks,
+                previousBinaryChunkCount = prevBinaryChunks
+            )
+
             if (existingSnap == null || !existingSnap.exists()) {
                 val folioDoc = FolioDocument(
                     id = docId,
@@ -292,12 +438,14 @@ class DocumentRepository(
                     extension = fileType.extension,
                     folderName = cleanFolder,
                     summary = summary,
-                    contentJson = contentJson,
+                    contentJson = cloudState.inlineContentJson,
                     sizeBytes = sizeBytes,
                     pageCount = pageCount,
                     pinned = pinned,
                     offlineAvailable = true,
-                    sourceUriString = sourceUriString
+                    sourceUriString = sourceUriString,
+                    payloadChunkCount = cloudState.payloadChunkCount,
+                    binaryChunkCount = cloudState.binaryChunkCount
                 )
                 val task = docRef.set(folioDoc.toCreateMap())
                 task.addOnFailureListener { err ->
@@ -311,10 +459,12 @@ class DocumentRepository(
                     "title" to cleanTitle,
                     "folderName" to cleanFolder,
                     "summary" to summary,
-                    "contentJson" to contentJson,
+                    "contentJson" to cloudState.inlineContentJson,
                     "sizeBytes" to sizeBytes,
                     "pageCount" to pageCount,
                     "offlineAvailable" to true,
+                    "payloadChunkCount" to cloudState.payloadChunkCount,
+                    "binaryChunkCount" to cloudState.binaryChunkCount,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 val task = docRef.update(updates)
@@ -402,6 +552,25 @@ class DocumentRepository(
             val docRef = db.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
+            val chunksCol = docRef.collection("chunks")
+            val chunkSnap = if (networkMonitor.isCurrentlyOnline()) {
+                withTimeoutOrNull(2500L) { chunksCol.get().await() }
+            } else {
+                withTimeoutOrNull(1000L) { chunksCol.get(Source.CACHE).await() }
+            }
+            if (chunkSnap != null && !chunkSnap.isEmpty) {
+                chunkSnap.documents.chunked(20).forEach { group ->
+                    val batch = db.batch()
+                    group.forEach { batch.delete(it.reference) }
+                    val chunkDeleteTask = batch.commit()
+                    chunkDeleteTask.addOnFailureListener { err ->
+                        handleFirestoreError(err, OperationType.DELETE, chunksCol.path)
+                    }
+                    if (networkMonitor.isCurrentlyOnline()) {
+                        withTimeoutOrNull(3000L) { chunkDeleteTask.await() }
+                    }
+                }
+            }
             val task = docRef.delete()
             task.addOnFailureListener { err ->
                 handleFirestoreError(err, OperationType.DELETE, docPath)
@@ -416,5 +585,102 @@ class DocumentRepository(
             handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
+    }
+
+    private suspend fun prepareAndUploadChunks(
+        uid: String,
+        docId: String,
+        fileType: DocFileType,
+        fullContentJson: String,
+        previousPayloadChunkCount: Int = 0,
+        previousBinaryChunkCount: Int = 0
+    ): PreparedCloudState {
+        val (inlineContentJson, payloadChunks) = withContext(Dispatchers.Default) {
+            if (fullContentJson.length > CloudBlobChunker.INLINE_JSON_LIMIT) {
+                val chunks = CloudBlobChunker.compressTextAndChunk(fullContentJson)
+                "" to chunks
+            } else {
+                fullContentJson to emptyList()
+            }
+        }
+
+        val binaryChunks = withContext(Dispatchers.IO) {
+            if (fileType == DocFileType.PDF) {
+                val rawPdfBytes = fileVault.readLocalRawBytesIfWithinLimit(
+                    docId = docId,
+                    fileType = fileType,
+                    maxBytes = CloudBlobChunker.MAX_RAW_CLOUD_BYTES
+                )
+                if (rawPdfBytes != null) {
+                    runCatching { CloudBlobChunker.compressAndChunk(rawPdfBytes) }
+                        .getOrElse { emptyList() }
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
+        }
+
+        val chunksCol = db.collection("users").document(uid)
+            .collection("documents").document(docId)
+            .collection("chunks")
+
+        val operations = mutableListOf<Pair<String, Map<String, Any>?>>()
+        payloadChunks.forEachIndexed { index, chunkData ->
+            operations += "payload_$index" to mapOf(
+                "userId" to uid,
+                "docId" to docId,
+                "kind" to "payload",
+                "index" to index,
+                "totalChunks" to payloadChunks.size,
+                "data" to chunkData,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        }
+        binaryChunks.forEachIndexed { index, chunkData ->
+            operations += "binary_$index" to mapOf(
+                "userId" to uid,
+                "docId" to docId,
+                "kind" to "binary",
+                "index" to index,
+                "totalChunks" to binaryChunks.size,
+                "data" to chunkData,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        }
+        for (staleIdx in payloadChunks.size until previousPayloadChunkCount) {
+            operations += "payload_$staleIdx" to null
+        }
+        for (staleIdx in binaryChunks.size until previousBinaryChunkCount) {
+            operations += "binary_$staleIdx" to null
+        }
+
+        if (operations.isNotEmpty()) {
+            operations.chunked(6).forEach { batchOps ->
+                val batch = db.batch()
+                batchOps.forEach { (chunkId, payloadMap) ->
+                    val ref = chunksCol.document(chunkId)
+                    if (payloadMap == null) {
+                        batch.delete(ref)
+                    } else {
+                        batch.set(ref, payloadMap)
+                    }
+                }
+                val task = batch.commit()
+                task.addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.WRITE, chunksCol.path)
+                }
+                if (networkMonitor.isCurrentlyOnline()) {
+                    withTimeoutOrNull(8000L) { task.await() }
+                }
+            }
+        }
+
+        return PreparedCloudState(
+            inlineContentJson = inlineContentJson,
+            payloadChunkCount = payloadChunks.size,
+            binaryChunkCount = binaryChunks.size
+        )
     }
 }

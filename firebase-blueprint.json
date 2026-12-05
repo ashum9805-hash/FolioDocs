@@ -55,6 +55,14 @@
           "type": "string",
           "description": "Optional SAF content URI string if imported from device storage."
         },
+        "payloadChunkCount": {
+          "type": "integer",
+          "description": "Number of compressed JSON payload chunks stored in the chunks subcollection (0 when stored inline)."
+        },
+        "binaryChunkCount": {
+          "type": "integer",
+          "description": "Number of compressed native binary chunks (e.g. imported PDF) stored in the chunks subcollection."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -81,6 +89,52 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "DocumentChunk": {
+      "title": "DocumentChunk",
+      "description": "GZIP-compressed Base64 chunk for large document payloads (>450 KB) or native binaries (PDF).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent user document."
+        },
+        "docId": {
+          "type": "string",
+          "description": "Parent FolioDocument ID."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["payload", "binary"],
+          "description": "Whether this chunk holds structured JSON payload or native binary file bytes."
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk sequence index."
+        },
+        "totalChunks": {
+          "type": "integer",
+          "description": "Total number of chunks for this kind."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded slice of the GZIP-compressed payload or binary."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last chunk write."
+        }
+      },
+      "required": [
+        "userId",
+        "docId",
+        "kind",
+        "index",
+        "totalChunks",
+        "data",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -89,6 +143,12 @@
         "$ref": "#/entities/FolioDocument"
       },
       "description": "User-scoped collection of synced documents for FolioDocs."
+    },
+    "/users/{userId}/documents/{docId}/chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/DocumentChunk"
+      },
+      "description": "Chunked compressed payload and native binary subcollection for large FolioDocs documents."
     }
   }
 }
