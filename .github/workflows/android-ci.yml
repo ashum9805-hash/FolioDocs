@@ -87,8 +87,20 @@ jobs:
 
       # Optional: Add GitHub Secrets RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD
       # (with keyAlias "upload") to also produce signed Release APK & AAB artifacts.
+      - name: Check release signing configuration
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          if [[ -n "$RELEASE_KEYSTORE_BASE64" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build Signed Release APK & AAB (if keystore secrets configured)
-        if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+        if: steps.signing.outputs.configured == 'true'
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
@@ -104,7 +116,7 @@ jobs:
           ./gradlew assembleRelease bundleRelease --no-daemon
 
       - name: Upload Signed Release artifacts
-        if: ${{ success() && secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+        if: success() && steps.signing.outputs.configured == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: FolioDocs-release-artifacts
