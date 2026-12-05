@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.DocumentRepository
+import com.example.data.LocalGuestStore
 import com.example.data.NetworkMonitor
 import com.example.data.PreferencesRepository
 import com.example.data.UserUiPreferences
@@ -65,14 +66,18 @@ sealed interface DashboardEvent {
     data class OpenDocument(val document: FolioDocument) : DashboardEvent
     data class ShowMessage(val message: String) : DashboardEvent
     data class LaunchShareIntent(val intent: Intent) : DashboardEvent
+    data class RequireSignIn(val reason: String) : DashboardEvent
 }
 
 class DashboardViewModel(
     private val repository: DocumentRepository,
+    private val guestStore: LocalGuestStore,
     networkMonitor: NetworkMonitor,
     private val preferencesRepository: PreferencesRepository,
-    private val currentUserId: String
+    private val currentUserId: String?
 ) : ViewModel() {
+
+    val isSignedIn: Boolean = !currentUserId.isNullOrBlank()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -89,6 +94,17 @@ class DashboardViewModel(
     private val _events = MutableSharedFlow<DashboardEvent>()
     val events = _events.asSharedFlow()
 
+    init {
+        if (!currentUserId.isNullOrBlank()) {
+            viewModelScope.launch {
+                val pendingGuestDocs = guestStore.drainDocumentsForCloudSync()
+                if (pendingGuestDocs.isNotEmpty()) {
+                    repository.syncExistingLocalDocuments(pendingGuestDocs)
+                }
+            }
+        }
+    }
+
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnlineFlow
         .stateIn(
             scope = viewModelScope,
@@ -104,7 +120,11 @@ class DashboardViewModel(
         )
 
     private val documentsStream: StateFlow<UiState<List<DocumentListItem>>> =
-        repository.observeDocuments(currentUserId)
+        (if (currentUserId.isNullOrBlank()) {
+            guestStore.observeDocuments()
+        } else {
+            repository.observeDocuments(currentUserId)
+        })
             .map<List<DocumentListItem>, UiState<List<DocumentListItem>>> { items ->
                 UiState.Success(items)
             }
@@ -228,6 +248,14 @@ class DashboardViewModel(
     }
 
     fun createNewDocument(title: String, fileType: DocFileType, folderName: String) {
+        if (currentUserId.isNullOrBlank()) {
+            viewModelScope.launch {
+                _events.emit(
+                    DashboardEvent.RequireSignIn("Sign in with Google to create, edit, and save new documents.")
+                )
+            }
+            return
+        }
         if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
@@ -247,14 +275,18 @@ class DashboardViewModel(
         if (_isBusy.value) return
         viewModelScope.launch {
             _isBusy.value = true
-            val result = repository.importFromDeviceUri(uri)
+            val result = if (currentUserId.isNullOrBlank()) {
+                guestStore.importFromUri(uri)
+            } else {
+                repository.importFromDeviceUri(uri)
+            }
             _isBusy.value = false
             result.onSuccess { doc ->
-                _events.emit(DashboardEvent.ShowMessage("Imported ${doc.title}.${doc.extension}"))
+                _events.emit(DashboardEvent.ShowMessage("Opened ${doc.title}.${doc.extension}"))
                 _events.emit(DashboardEvent.OpenDocument(doc))
             }.onFailure { err ->
                 _events.emit(
-                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Unable to import file")
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Unable to open file")
                 )
             }
         }
@@ -262,6 +294,10 @@ class DashboardViewModel(
 
     fun togglePinned(item: DocumentListItem) {
         viewModelScope.launch {
+            if (currentUserId.isNullOrBlank()) {
+                guestStore.togglePinned(item.document.id)
+                return@launch
+            }
             val result = repository.togglePinned(item.document.id, !item.document.pinned)
             result.onFailure { err ->
                 _events.emit(
@@ -272,6 +308,14 @@ class DashboardViewModel(
     }
 
     fun moveToFolder(docId: String, folderName: String) {
+        if (currentUserId.isNullOrBlank()) {
+            viewModelScope.launch {
+                _events.emit(
+                    DashboardEvent.RequireSignIn("Sign in with Google to organize folders across cloud sync.")
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             val result = repository.updateFolder(docId, folderName)
             result.onSuccess {
@@ -286,6 +330,11 @@ class DashboardViewModel(
 
     fun deleteDocument(item: DocumentListItem) {
         viewModelScope.launch {
+            if (currentUserId.isNullOrBlank()) {
+                guestStore.deleteDocument(item.document.id, item.document.resolvedType())
+                _events.emit(DashboardEvent.ShowMessage("Removed ${item.document.title}"))
+                return@launch
+            }
             val result = repository.deleteDocument(
                 item.document.id,
                 item.document.resolvedType()

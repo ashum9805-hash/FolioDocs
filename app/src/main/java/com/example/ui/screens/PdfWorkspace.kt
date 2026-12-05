@@ -74,6 +74,8 @@ fun PdfWorkspace(
     pdfBitmap: Bitmap?,
     isRenderingPdf: Boolean,
     isEditMode: Boolean,
+    isSignedIn: Boolean = true,
+    onRequireSignIn: (String) -> Unit = {},
     onSelectPage: (Int) -> Unit,
     onUpdatePageText: (heading: String?, body: String?) -> Unit,
     onAddPage: () -> Unit,
@@ -151,12 +153,22 @@ fun PdfWorkspace(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Tap anywhere on the page to pin a note stamp",
+                    text = if (isSignedIn) {
+                        "Tap anywhere on the page to pin a note stamp"
+                    } else {
+                        "Reading preview • Sign in to annotate or edit"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 AssistChip(
-                    onClick = { pendingNoteCoords = 0.14f to 0.14f },
+                    onClick = {
+                        if (!isSignedIn) {
+                            onRequireSignIn("Sign in with Google to add note stamps and save PDF changes.")
+                        } else {
+                            pendingNoteCoords = 0.14f to 0.14f
+                        }
+                    },
                     label = { Text("+ Stamp") },
                     leadingIcon = { Icon(Icons.AutoMirrored.Outlined.StickyNote2, null, Modifier.size(16.dp)) }
                 )
@@ -181,13 +193,19 @@ fun PdfWorkspace(
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         modifier = Modifier
                             .size(width = baseWidth, height = baseWidth * 1.414f)
-                            .pointerInput(safeIndex) {
-                                detectTapGestures { offset ->
-                                    val xf = (offset.x / size.width.toFloat()).coerceIn(0.05f, 0.72f)
-                                    val yf = (offset.y / size.height.toFloat()).coerceIn(0.05f, 0.85f)
-                                    pendingNoteCoords = xf to yf
+                            .then(
+                                if (isSignedIn) {
+                                    Modifier.pointerInput(safeIndex) {
+                                        detectTapGestures { offset ->
+                                            val xf = (offset.x / size.width.toFloat()).coerceIn(0.05f, 0.72f)
+                                            val yf = (offset.y / size.height.toFloat()).coerceIn(0.05f, 0.85f)
+                                            pendingNoteCoords = xf to yf
+                                        }
+                                    }
+                                } else {
+                                    Modifier
                                 }
-                            }
+                            )
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             when {
@@ -262,14 +280,16 @@ fun PdfWorkspace(
                                                 color = Color.White,
                                                 fontWeight = FontWeight.Bold
                                             )
-                                            Icon(
-                                                imageVector = Icons.Outlined.Close,
-                                                contentDescription = "Remove note",
-                                                tint = Color.White,
-                                                modifier = Modifier
-                                                    .size(14.dp)
-                                                    .clickable { onRemoveAnnotation(ann.id) }
-                                            )
+                                            if (isSignedIn) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Close,
+                                                    contentDescription = "Remove note",
+                                                    tint = Color.White,
+                                                    modifier = Modifier
+                                                        .size(14.dp)
+                                                        .clickable { onRemoveAnnotation(ann.id) }
+                                                )
+                                            }
                                         }
                                     }
                                 }

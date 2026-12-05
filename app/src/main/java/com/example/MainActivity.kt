@@ -27,11 +27,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.auth.AuthScreen
+import com.example.auth.GoogleSignInPromptSheet
+import com.example.auth.attemptAutoSignIn
 import com.example.auth.signOut
 import com.example.data.DocumentRepository
+import com.example.data.LocalGuestStore
 import com.example.data.NetworkMonitor
 import com.example.data.PreferencesRepository
+import com.example.data.UserUiPreferences
 import com.example.engine.LocalFileVault
 import com.example.model.FolioDocument
 import com.example.model.ThemePreference
@@ -62,9 +65,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun AppRoot() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
     val prefsRepo = remember(context) { PreferencesRepository(context.applicationContext) }
     val preferences by prefsRepo.preferencesFlow.collectAsStateWithLifecycle(
-        initialValue = com.example.data.UserUiPreferences()
+        initialValue = UserUiPreferences()
     )
     val darkTheme = when (preferences.themePreference) {
         ThemePreference.SYSTEM -> isSystemInDarkTheme()
@@ -74,6 +79,8 @@ private fun AppRoot() {
 
     FolioDocsTheme(darkTheme = darkTheme) {
         var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+        var signInPromptReason by remember { mutableStateOf<String?>(null) }
+        var activeDocument by remember { mutableStateOf<FolioDocument?>(null) }
 
         DisposableEffect(Unit) {
             val listener = FirebaseAuth.AuthStateListener { auth ->
@@ -83,33 +90,61 @@ private fun AppRoot() {
             onDispose { Firebase.auth.removeAuthStateListener(listener) }
         }
 
-        val user = currentUser
-        if (user == null) {
-            AuthScreen(
-                onAuthSuccess = { currentUser = Firebase.auth.currentUser }
+        // Quietly restore an existing Google session if already authorized, without blocking startup
+        LaunchedEffect(Unit) {
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = { currentUser = Firebase.auth.currentUser },
+                onUnauthenticated = {},
+                scope = scope
             )
-        } else {
-            key(user.uid) {
-                AuthenticatedFolioApp(
-                    user = user,
-                    preferencesRepository = prefsRepo
-                )
-            }
+        }
+
+        val sessionKey = currentUser?.uid ?: "guest"
+        key(sessionKey) {
+            FolioAppContent(
+                user = currentUser,
+                preferencesRepository = prefsRepo,
+                activeDocument = activeDocument,
+                onActiveDocumentChange = { activeDocument = it },
+                onRequestSignIn = { reason -> signInPromptReason = reason },
+                onSignOut = {
+                    activeDocument = null
+                    signOut(credentialManager, scope)
+                }
+            )
+        }
+
+        signInPromptReason?.let { reason ->
+            GoogleSignInPromptSheet(
+                reason = reason,
+                onDismiss = { signInPromptReason = null },
+                onAuthSuccess = {
+                    signInPromptReason = null
+                    currentUser = Firebase.auth.currentUser
+                }
+            )
         }
     }
 }
 
 @Composable
-private fun AuthenticatedFolioApp(
-    user: FirebaseUser,
-    preferencesRepository: PreferencesRepository
+private fun FolioAppContent(
+    user: FirebaseUser?,
+    preferencesRepository: PreferencesRepository,
+    activeDocument: FolioDocument?,
+    onActiveDocumentChange: (FolioDocument?) -> Unit,
+    onRequestSignIn: (String) -> Unit,
+    onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val uid = user?.uid
+    val isSignedIn = !uid.isNullOrBlank()
+    val vmKey = uid ?: "guest"
 
     val dashboardViewModel: DashboardViewModel = viewModel(
-        key = user.uid,
+        key = vmKey,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
@@ -128,17 +163,20 @@ private fun AuthenticatedFolioApp(
                     } catch (_: IllegalStateException) {
                     }
                 }
+                val vault = LocalFileVault(app)
                 val networkMonitor = NetworkMonitor(app)
                 val repository = DocumentRepository(
                     db = db,
-                    fileVault = LocalFileVault(app),
+                    fileVault = vault,
                     networkMonitor = networkMonitor
                 )
+                val guestStore = LocalGuestStore(app, vault)
                 DashboardViewModel(
                     repository = repository,
+                    guestStore = guestStore,
                     networkMonitor = networkMonitor,
                     preferencesRepository = preferencesRepository,
-                    currentUserId = user.uid
+                    currentUserId = uid
                 )
             }
         }
@@ -153,7 +191,6 @@ private fun AuthenticatedFolioApp(
     val isBusy by dashboardViewModel.isBusy.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    var activeDocument by remember { mutableStateOf<FolioDocument?>(null) }
     var pendingExportDoc by remember { mutableStateOf<FolioDocument?>(null) }
 
     val importDocumentLauncher = rememberLauncherForActivityResult(
@@ -189,9 +226,10 @@ private fun AuthenticatedFolioApp(
     LaunchedEffect(dashboardViewModel) {
         dashboardViewModel.events.collect { event ->
             when (event) {
-                is DashboardEvent.OpenDocument -> activeDocument = event.document
+                is DashboardEvent.OpenDocument -> onActiveDocumentChange(event.document)
                 is DashboardEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
                 is DashboardEvent.LaunchShareIntent -> context.startActivity(event.intent)
+                is DashboardEvent.RequireSignIn -> onRequestSignIn(event.reason)
             }
         }
     }
@@ -199,8 +237,9 @@ private fun AuthenticatedFolioApp(
     Crossfade(targetState = activeDocument, label = "screen_transition") { openDoc ->
         if (openDoc == null) {
             DashboardScreen(
-                userEmail = user.email.orEmpty(),
-                userName = user.displayName.orEmpty(),
+                isSignedIn = isSignedIn,
+                userEmail = user?.email.orEmpty(),
+                userName = user?.displayName.orEmpty(),
                 dashboardState = dashboardState,
                 searchQuery = searchQuery,
                 selectedFilter = selectedFilter,
@@ -229,20 +268,18 @@ private fun AuthenticatedFolioApp(
                     )
                 },
                 onCreateDocument = dashboardViewModel::createNewDocument,
-                onOpenDocument = { doc -> activeDocument = doc },
+                onOpenDocument = { doc -> onActiveDocumentChange(doc) },
                 onTogglePin = dashboardViewModel::togglePinned,
                 onMoveFolder = dashboardViewModel::moveToFolder,
                 onExportDocument = launchExport,
                 onShareDocument = dashboardViewModel::shareDocument,
                 onDeleteDocument = dashboardViewModel::deleteDocument,
-                onSignOut = {
-                    activeDocument = null
-                    signOut(credentialManager, scope)
-                }
+                onRequestSignIn = onRequestSignIn,
+                onSignOut = onSignOut
             )
         } else {
             val workspaceViewModel: WorkspaceViewModel = viewModel(
-                key = "${user.uid}_${openDoc.id}",
+                key = "${vmKey}_${openDoc.id}",
                 factory = viewModelFactory {
                     initializer {
                         val app = checkNotNull(this[APPLICATION_KEY]) {
@@ -257,14 +294,17 @@ private fun AuthenticatedFolioApp(
                         )
                         WorkspaceViewModel(
                             repository = repo,
-                            initialDocument = openDoc
+                            initialDocument = openDoc,
+                            isSignedIn = isSignedIn
                         )
                     }
                 }
             )
             WorkspaceScreen(
                 viewModel = workspaceViewModel,
-                onNavigateBack = { activeDocument = null },
+                isSignedIn = isSignedIn,
+                onRequireSignIn = onRequestSignIn,
+                onNavigateBack = { onActiveDocumentChange(null) },
                 onExportRequested = { doc -> launchExport(doc) }
             )
         }

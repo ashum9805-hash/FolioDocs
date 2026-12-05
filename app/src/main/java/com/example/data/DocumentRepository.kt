@@ -232,12 +232,38 @@ class DocumentRepository(
         }
     }
 
+    suspend fun syncExistingLocalDocuments(docs: List<FolioDocument>) {
+        if (docs.isEmpty()) return
+        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() } ?: return
+        docs.forEach { doc ->
+            val docPath = "users/$uid/documents/${doc.id}"
+            try {
+                val migrated = doc.copy(userId = uid)
+                val docRef = db.collection("users").document(uid)
+                    .collection("documents").document(doc.id)
+                val task = docRef.set(migrated.toCreateMap())
+                task.addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.CREATE, docPath)
+                }
+                if (networkMonitor.isCurrentlyOnline()) {
+                    withTimeoutOrNull(2000L) { task.await() }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.CREATE, docPath)
+            }
+        }
+    }
+
     suspend fun saveDocumentEdits(
         docId: String,
         title: String,
         folderName: String,
         fileType: DocFileType,
-        payload: DocumentPayload
+        payload: DocumentPayload,
+        pinned: Boolean = false,
+        sourceUriString: String? = null
     ): Result<FolioDocument?> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
@@ -256,22 +282,48 @@ class DocumentRepository(
                 .collection("documents").document(docId)
             docPath = docRef.path
 
-            val updates = mapOf(
-                "title" to cleanTitle,
-                "folderName" to cleanFolder,
-                "summary" to summary,
-                "contentJson" to contentJson,
-                "sizeBytes" to sizeBytes,
-                "pageCount" to pageCount,
-                "offlineAvailable" to true,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            val task = docRef.update(updates)
-            task.addOnFailureListener { err ->
-                handleFirestoreError(err, OperationType.UPDATE, docPath)
-            }
-            if (networkMonitor.isCurrentlyOnline()) {
-                withTimeoutOrNull(2500L) { task.await() }
+            val existingSnap = withTimeoutOrNull(1500L) { docRef.get().await() }
+            if (existingSnap == null || !existingSnap.exists()) {
+                val folioDoc = FolioDocument(
+                    id = docId,
+                    userId = uid,
+                    title = cleanTitle,
+                    fileType = fileType.label,
+                    extension = fileType.extension,
+                    folderName = cleanFolder,
+                    summary = summary,
+                    contentJson = contentJson,
+                    sizeBytes = sizeBytes,
+                    pageCount = pageCount,
+                    pinned = pinned,
+                    offlineAvailable = true,
+                    sourceUriString = sourceUriString
+                )
+                val task = docRef.set(folioDoc.toCreateMap())
+                task.addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.CREATE, docPath)
+                }
+                if (networkMonitor.isCurrentlyOnline()) {
+                    withTimeoutOrNull(2500L) { task.await() }
+                }
+            } else {
+                val updates = mapOf(
+                    "title" to cleanTitle,
+                    "folderName" to cleanFolder,
+                    "summary" to summary,
+                    "contentJson" to contentJson,
+                    "sizeBytes" to sizeBytes,
+                    "pageCount" to pageCount,
+                    "offlineAvailable" to true,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                val task = docRef.update(updates)
+                task.addOnFailureListener { err ->
+                    handleFirestoreError(err, OperationType.UPDATE, docPath)
+                }
+                if (networkMonitor.isCurrentlyOnline()) {
+                    withTimeoutOrNull(2500L) { task.await() }
+                }
             }
             Result.success(null)
         } catch (e: CancellationException) {

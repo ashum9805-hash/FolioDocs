@@ -51,7 +51,8 @@ sealed interface WorkspaceEvent {
 
 class WorkspaceViewModel(
     private val repository: DocumentRepository,
-    initialDocument: FolioDocument
+    initialDocument: FolioDocument,
+    private val isSignedIn: Boolean = true
 ) : ViewModel() {
 
     private val fileType: DocFileType = initialDocument.resolvedType()
@@ -64,7 +65,7 @@ class WorkspaceViewModel(
             title = initialDocument.title,
             folderName = initialDocument.folderName,
             payload = initialPayload,
-            isEditMode = fileType == DocFileType.TXT
+            isEditMode = isSignedIn && fileType == DocFileType.TXT
         )
     )
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
@@ -405,7 +406,9 @@ class WorkspaceViewModel(
                 title = state.title,
                 folderName = state.folderName,
                 fileType = fileType,
-                payload = state.payload
+                payload = state.payload,
+                pinned = state.document.pinned,
+                sourceUriString = state.document.sourceUriString
             )
             _uiState.update { it.copy(isSaving = false) }
             result.onSuccess {

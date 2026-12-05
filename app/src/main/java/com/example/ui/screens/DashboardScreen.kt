@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Add
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.Contrast
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material3.AlertDialog
@@ -101,6 +103,7 @@ import com.example.viewmodel.UiState
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
+    isSignedIn: Boolean,
     userEmail: String,
     userName: String,
     dashboardState: UiState<DashboardData>,
@@ -125,6 +128,7 @@ fun DashboardScreen(
     onExportDocument: (FolioDocument) -> Unit,
     onShareDocument: (DocumentListItem) -> Unit,
     onDeleteDocument: (DocumentListItem) -> Unit,
+    onRequestSignIn: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
     var showCreateSheet by remember { mutableStateOf(false) }
@@ -135,8 +139,12 @@ fun DashboardScreen(
     var showAccountMenu by remember { mutableStateOf(false) }
 
     val openCreateWith = { type: DocFileType ->
-        createInitialType = type
-        showCreateSheet = true
+        if (!isSignedIn) {
+            onRequestSignIn("Sign in with Google to create, edit, and save new ${type.label} documents.")
+        } else {
+            createInitialType = type
+            showCreateSheet = true
+        }
     }
 
     Scaffold(
@@ -157,7 +165,14 @@ fun DashboardScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         val pendingCount = (dashboardState as? UiState.Success)?.data?.summary?.pendingSyncCount ?: 0
-                        NetworkSyncChip(isOnline = isOnline, pendingCount = pendingCount)
+                        NetworkSyncChip(
+                            isSignedIn = isSignedIn,
+                            isOnline = isOnline,
+                            pendingCount = pendingCount,
+                            onSignInClick = {
+                                onRequestSignIn("Sign in with Google to enable cloud sync across sessions.")
+                            }
+                        )
                     }
                 },
                 actions = {
@@ -197,7 +212,11 @@ fun DashboardScreen(
                     Box {
                         Surface(
                             shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
+                            color = if (isSignedIn) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
                             modifier = Modifier
                                 .padding(end = 10.dp)
                                 .size(38.dp)
@@ -206,14 +225,23 @@ fun DashboardScreen(
                                 .testTag("account_avatar_button")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                val initial = (userName.firstOrNull() ?: userEmail.firstOrNull() ?: 'F')
-                                    .uppercaseChar().toString()
-                                Text(
-                                    text = initial,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                if (isSignedIn) {
+                                    val initial = (userName.firstOrNull() ?: userEmail.firstOrNull() ?: 'F')
+                                        .uppercaseChar().toString()
+                                    Text(
+                                        text = initial,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Outlined.PersonOutline,
+                                        contentDescription = "Account menu",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
                         DropdownMenu(
@@ -222,16 +250,14 @@ fun DashboardScreen(
                         ) {
                             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                                 Text(
-                                    text = userName.ifBlank { "Google Account" },
+                                    text = if (isSignedIn) userName.ifBlank { "Google Account" } else "Local Browsing Mode",
                                     style = MaterialTheme.typography.titleSmall
                                 )
-                                if (userEmail.isNotBlank()) {
-                                    Text(
-                                        text = userEmail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                                Text(
+                                    text = if (isSignedIn && userEmail.isNotBlank()) userEmail else "Sign in to edit & sync to cloud",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                             DropdownMenuItem(
                                 text = {
@@ -253,20 +279,37 @@ fun DashboardScreen(
                                     onThemeChanged(next)
                                 }
                             )
-                            DropdownMenuItem(
-                                text = { Text("Sign out", color = MaterialTheme.colorScheme.error) },
-                                leadingIcon = {
-                                    Icon(
-                                        Icons.AutoMirrored.Outlined.Logout,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
-                                },
-                                onClick = {
-                                    showAccountMenu = false
-                                    onSignOut()
-                                }
-                            )
+                            if (isSignedIn) {
+                                DropdownMenuItem(
+                                    text = { Text("Sign out", color = MaterialTheme.colorScheme.error) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.Logout,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    },
+                                    onClick = {
+                                        showAccountMenu = false
+                                        onSignOut()
+                                    }
+                                )
+                            } else {
+                                DropdownMenuItem(
+                                    text = { Text("Sign in with Google", color = MaterialTheme.colorScheme.primary) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.AutoMirrored.Outlined.Login,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    },
+                                    onClick = {
+                                        showAccountMenu = false
+                                        onRequestSignIn("Sign in with Google to edit, create, and sync documents.")
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -419,6 +462,15 @@ fun DashboardScreen(
                         }
                     }
 
+                    if (!isSignedIn) {
+                        GuestBrowseBanner(
+                            onSignInClick = {
+                                onRequestSignIn("Sign in with Google to create, edit, and sync documents across devices.")
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                        )
+                    }
+
                     if (data.allItems.isNotEmpty()) {
                         DashboardMetricsStrip(
                             summary = data.summary,
@@ -463,7 +515,13 @@ fun DashboardScreen(
                                             onTogglePin = { onTogglePin(item) },
                                             onExport = { onExportDocument(item.document) },
                                             onShare = { onShareDocument(item) },
-                                            onMoveFolder = { moveTargetDoc = item.document },
+                                            onMoveFolder = {
+                                                if (!isSignedIn) {
+                                                    onRequestSignIn("Sign in with Google to organize folders across cloud sync.")
+                                                } else {
+                                                    moveTargetDoc = item.document
+                                                }
+                                            },
                                             onDelete = { deleteCandidate = item }
                                         )
                                     }
@@ -489,7 +547,13 @@ fun DashboardScreen(
                                             onTogglePin = { onTogglePin(item) },
                                             onExport = { onExportDocument(item.document) },
                                             onShare = { onShareDocument(item) },
-                                            onMoveFolder = { moveTargetDoc = item.document },
+                                            onMoveFolder = {
+                                                if (!isSignedIn) {
+                                                    onRequestSignIn("Sign in with Google to organize folders across cloud sync.")
+                                                } else {
+                                                    moveTargetDoc = item.document
+                                                }
+                                            },
                                             onDelete = { deleteCandidate = item }
                                         )
                                     }
@@ -555,7 +619,43 @@ fun DashboardScreen(
 }
 
 @Composable
-private fun NetworkSyncChip(isOnline: Boolean, pendingCount: Int) {
+private fun NetworkSyncChip(
+    isSignedIn: Boolean,
+    isOnline: Boolean,
+    pendingCount: Int,
+    onSignInClick: () -> Unit
+) {
+    if (!isSignedIn) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .clickable(onClick = onSignInClick)
+                .testTag("dashboard_sign_in_chip")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Outlined.Login,
+                    contentDescription = "Sign in",
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Sign in",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+        return
+    }
+
     val (icon, text, color) = when {
         !isOnline -> Triple(Icons.Outlined.CloudOff, "Offline", MaterialTheme.colorScheme.onSurfaceVariant)
         pendingCount > 0 -> Triple(Icons.Outlined.CloudSync, "Syncing ($pendingCount)", SyncAmber)
@@ -609,6 +709,41 @@ private fun QuickFormatCreateButton(
                 color = accent,
                 fontWeight = FontWeight.Bold
             )
+        }
+    }
+}
+
+@Composable
+private fun GuestBrowseBanner(
+    onSignInClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Browsing locally • Open & read files freely. Sign in to edit or save.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            TextButton(
+                onClick = onSignInClick,
+                modifier = Modifier.testTag("guest_banner_signin_button")
+            ) {
+                Text("Sign in")
+            }
         }
     }
 }

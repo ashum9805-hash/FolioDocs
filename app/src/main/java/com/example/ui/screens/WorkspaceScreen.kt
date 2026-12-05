@@ -62,6 +62,8 @@ import com.example.viewmodel.WorkspaceViewModel
 @Composable
 fun WorkspaceScreen(
     viewModel: WorkspaceViewModel,
+    isSignedIn: Boolean,
+    onRequireSignIn: (String) -> Unit,
     onNavigateBack: () -> Unit,
     onExportRequested: (FolioDocument) -> Unit
 ) {
@@ -118,9 +120,13 @@ fun WorkspaceScreen(
                     Column(
                         modifier = Modifier
                             .clickable {
-                                titleDraft = uiState.title
-                                folderDraft = uiState.folderName
-                                showRenameDialog = true
+                                if (!isSignedIn) {
+                                    onRequireSignIn("Sign in with Google to rename and organize documents.")
+                                } else {
+                                    titleDraft = uiState.title
+                                    folderDraft = uiState.folderName
+                                    showRenameDialog = true
+                                }
                             }
                     ) {
                         Row(
@@ -137,10 +143,10 @@ fun WorkspaceScreen(
                             FormatBadgePill(uiState.document.resolvedType())
                         }
                         Text(
-                            text = if (uiState.hasUnsavedChanges) {
-                                "${uiState.folderName} • Unsaved changes"
-                            } else {
-                                "${uiState.folderName} • Tap title to rename"
+                            text = when {
+                                !isSignedIn -> "${uiState.folderName} • Read-only preview"
+                                uiState.hasUnsavedChanges -> "${uiState.folderName} • Unsaved changes"
+                                else -> "${uiState.folderName} • Tap title to rename"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (uiState.hasUnsavedChanges) {
@@ -165,8 +171,14 @@ fun WorkspaceScreen(
                         Icon(Icons.Outlined.Share, contentDescription = "Share document")
                     }
                     FilledTonalButton(
-                        onClick = { viewModel.saveChanges() },
-                        enabled = !uiState.isSaving && uiState.hasUnsavedChanges,
+                        onClick = {
+                            if (!isSignedIn) {
+                                onRequireSignIn("Sign in with Google to edit and save changes to cloud sync.")
+                            } else {
+                                viewModel.saveChanges()
+                            }
+                        },
+                        enabled = !uiState.isSaving && (uiState.hasUnsavedChanges || !isSignedIn),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .padding(end = 8.dp)
@@ -206,7 +218,13 @@ fun WorkspaceScreen(
                 }
                 SegmentedButton(
                     selected = uiState.isEditMode,
-                    onClick = { viewModel.setEditMode(true) },
+                    onClick = {
+                        if (!isSignedIn) {
+                            onRequireSignIn("Sign in with Google to edit this document and save your changes.")
+                        } else {
+                            viewModel.setEditMode(true)
+                        }
+                    },
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     icon = { Icon(Icons.Outlined.Edit, null, Modifier.size(16.dp)) },
                     modifier = Modifier.testTag("mode_edit_button")
@@ -251,6 +269,8 @@ fun WorkspaceScreen(
                     pdfBitmap = uiState.pdfBitmap,
                     isRenderingPdf = uiState.isRenderingPdf,
                     isEditMode = uiState.isEditMode,
+                    isSignedIn = isSignedIn,
+                    onRequireSignIn = onRequireSignIn,
                     onSelectPage = viewModel::selectPdfPage,
                     onUpdatePageText = viewModel::updateCurrentPdfPageText,
                     onAddPage = viewModel::addPdfPage,
@@ -310,8 +330,12 @@ fun WorkspaceScreen(
                 Button(
                     onClick = {
                         showDiscardDialog = false
-                        viewModel.saveChanges()
-                        onNavigateBack()
+                        if (!isSignedIn) {
+                            onRequireSignIn("Sign in with Google to save your edits to cloud sync.")
+                        } else {
+                            viewModel.saveChanges()
+                            onNavigateBack()
+                        }
                     }
                 ) {
                     Text("Save & Close")
