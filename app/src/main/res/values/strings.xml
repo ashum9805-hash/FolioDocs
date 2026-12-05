@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">FolioDocs</string>
+    <string name="sign_in_title">Your Portable Document Studio</string>
+    <string name="sign_in_subtitle">Read, edit, and author PDF, PPTX, DOCX, and TXT files on device with automatic cloud sync and offline access.</string>
+    <string name="sign_in_google_cta">Sign in with Google</string>
+    <string name="dashboard_search_hint">Search documents or folders…</string>
+    <string name="empty_vault_title">Your document folio is ready</string>
+    <string name="empty_vault_subtitle">Import PDF, PowerPoint, Word, or text files from your device—or compose a new document from scratch.</string>
+    <string name="action_import_device">Open from Device</string>
+    <string name="action_new_document">New Document</string>
+    <string name="sync_status_synced">Cloud Synced</string>
+    <string name="sync_status_pending">Pending Sync</string>
+    <string name="sync_status_offline">Offline Mode</string>
+</resources>

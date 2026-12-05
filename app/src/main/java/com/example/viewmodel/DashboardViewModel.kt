@@ -1,0 +1,344 @@
+package com.example.viewmodel
+
+import android.content.Intent
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.DocumentRepository
+import com.example.data.NetworkMonitor
+import com.example.data.PreferencesRepository
+import com.example.data.UserUiPreferences
+import com.example.model.DocFileType
+import com.example.model.DocumentListItem
+import com.example.model.FolioDocument
+import com.example.model.SortOrder
+import com.example.model.SyncStatus
+import com.example.model.ThemePreference
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+sealed interface UiState<out T> {
+    data object Loading : UiState<Nothing>
+    data class Success<T>(val data: T) : UiState<T>
+    data class Error(val message: String) : UiState<Nothing>
+}
+
+enum class DashboardFilter(val label: String) {
+    ALL("All"),
+    PINNED("Pinned"),
+    PDF("PDF"),
+    PPTX("PPTX"),
+    DOCX("DOCX"),
+    TXT("TXT")
+}
+
+data class DashboardSummary(
+    val totalCount: Int = 0,
+    val offlineReadyCount: Int = 0,
+    val pendingSyncCount: Int = 0,
+    val pdfCount: Int = 0,
+    val pptxCount: Int = 0,
+    val docxCount: Int = 0,
+    val txtCount: Int = 0
+)
+
+data class DashboardData(
+    val allItems: List<DocumentListItem>,
+    val filteredItems: List<DocumentListItem>,
+    val folders: List<String>,
+    val summary: DashboardSummary
+)
+
+sealed interface DashboardEvent {
+    data class OpenDocument(val document: FolioDocument) : DashboardEvent
+    data class ShowMessage(val message: String) : DashboardEvent
+    data class LaunchShareIntent(val intent: Intent) : DashboardEvent
+}
+
+class DashboardViewModel(
+    private val repository: DocumentRepository,
+    networkMonitor: NetworkMonitor,
+    private val preferencesRepository: PreferencesRepository,
+    private val currentUserId: String
+) : ViewModel() {
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _selectedFilter = MutableStateFlow(DashboardFilter.ALL)
+    val selectedFilter: StateFlow<DashboardFilter> = _selectedFilter.asStateFlow()
+
+    private val _selectedFolder = MutableStateFlow("All Folders")
+    val selectedFolder: StateFlow<String> = _selectedFolder.asStateFlow()
+
+    private val _isBusy = MutableStateFlow(false)
+    val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _events = MutableSharedFlow<DashboardEvent>()
+    val events = _events.asSharedFlow()
+
+    val isOnline: StateFlow<Boolean> = networkMonitor.isOnlineFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = true
+        )
+
+    val preferences: StateFlow<UserUiPreferences> = preferencesRepository.preferencesFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+            initialValue = UserUiPreferences()
+        )
+
+    private val documentsStream: StateFlow<UiState<List<DocumentListItem>>> =
+        repository.observeDocuments(currentUserId)
+            .map<List<DocumentListItem>, UiState<List<DocumentListItem>>> { items ->
+                UiState.Success(items)
+            }
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val rootError = firestoreError ?: error
+                Log.w(TAG, "Error observing documents", rootError)
+                emit(UiState.Error(rootError.message ?: "Unable to sync documents"))
+            }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
+            )
+
+    val dashboardState: StateFlow<UiState<DashboardData>> = combine(
+        documentsStream,
+        _searchQuery,
+        _selectedFilter,
+        _selectedFolder,
+        preferences
+    ) { rawState, query, filter, folder, prefs ->
+        when (rawState) {
+            is UiState.Loading -> UiState.Loading
+            is UiState.Error -> UiState.Error(rawState.message)
+            is UiState.Success -> {
+                val items = rawState.data
+                val folders = listOf("All Folders") + items
+                    .map { it.document.folderName }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .sorted()
+
+                val summary = DashboardSummary(
+                    totalCount = items.size,
+                    offlineReadyCount = items.count { it.document.offlineAvailable },
+                    pendingSyncCount = items.count { it.syncStatus == SyncStatus.PENDING_UPLOAD },
+                    pdfCount = items.count { it.document.resolvedType() == DocFileType.PDF },
+                    pptxCount = items.count { it.document.resolvedType() == DocFileType.PPTX },
+                    docxCount = items.count { it.document.resolvedType() == DocFileType.DOCX },
+                    txtCount = items.count { it.document.resolvedType() == DocFileType.TXT }
+                )
+
+                val trimmedQuery = query.trim()
+                val filtered = items.filter { item ->
+                    val doc = item.document
+                    val matchesFilter = when (filter) {
+                        DashboardFilter.ALL -> true
+                        DashboardFilter.PINNED -> doc.pinned
+                        DashboardFilter.PDF -> doc.resolvedType() == DocFileType.PDF
+                        DashboardFilter.PPTX -> doc.resolvedType() == DocFileType.PPTX
+                        DashboardFilter.DOCX -> doc.resolvedType() == DocFileType.DOCX
+                        DashboardFilter.TXT -> doc.resolvedType() == DocFileType.TXT
+                    }
+                    val matchesFolder = folder == "All Folders" ||
+                        doc.folderName.equals(folder, ignoreCase = true)
+                    val matchesQuery = trimmedQuery.isBlank() ||
+                        doc.title.contains(trimmedQuery, ignoreCase = true) ||
+                        doc.summary.contains(trimmedQuery, ignoreCase = true) ||
+                        doc.folderName.contains(trimmedQuery, ignoreCase = true)
+                    matchesFilter && matchesFolder && matchesQuery
+                }.let { list ->
+                    when (prefs.sortOrder) {
+                        SortOrder.RECENT -> list.sortedWith(
+                            compareByDescending<DocumentListItem> { it.document.pinned }
+                                .thenByDescending { it.document.updatedAt?.seconds ?: Long.MAX_VALUE }
+                        )
+                        SortOrder.TITLE -> list.sortedWith(
+                            compareByDescending<DocumentListItem> { it.document.pinned }
+                                .thenBy { it.document.title.lowercase() }
+                        )
+                        SortOrder.TYPE -> list.sortedWith(
+                            compareByDescending<DocumentListItem> { it.document.pinned }
+                                .thenBy { it.document.fileType }
+                                .thenBy { it.document.title.lowercase() }
+                        )
+                    }
+                }
+
+                UiState.Success(
+                    DashboardData(
+                        allItems = items,
+                        filteredItems = filtered,
+                        folders = folders,
+                        summary = summary
+                    )
+                )
+            }
+        }
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = UiState.Loading
+    )
+
+    fun onSearchChanged(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun onFilterSelected(filter: DashboardFilter) {
+        _selectedFilter.value = filter
+    }
+
+    fun onFolderSelected(folder: String) {
+        _selectedFolder.value = folder
+    }
+
+    fun setGridView(isGrid: Boolean) {
+        viewModelScope.launch { preferencesRepository.setGridView(isGrid) }
+    }
+
+    fun setSortOrder(order: SortOrder) {
+        viewModelScope.launch { preferencesRepository.setSortOrder(order) }
+    }
+
+    fun setThemePreference(theme: ThemePreference) {
+        viewModelScope.launch { preferencesRepository.setThemePreference(theme) }
+    }
+
+    fun createNewDocument(title: String, fileType: DocFileType, folderName: String) {
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.createDocument(title, fileType, folderName)
+            _isBusy.value = false
+            result.onSuccess { doc ->
+                _events.emit(DashboardEvent.OpenDocument(doc))
+            }.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Failed to create document")
+                )
+            }
+        }
+    }
+
+    fun importFromDevice(uri: Uri) {
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            val result = repository.importFromDeviceUri(uri)
+            _isBusy.value = false
+            result.onSuccess { doc ->
+                _events.emit(DashboardEvent.ShowMessage("Imported ${doc.title}.${doc.extension}"))
+                _events.emit(DashboardEvent.OpenDocument(doc))
+            }.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Unable to import file")
+                )
+            }
+        }
+    }
+
+    fun togglePinned(item: DocumentListItem) {
+        viewModelScope.launch {
+            val result = repository.togglePinned(item.document.id, !item.document.pinned)
+            result.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Failed to update pin")
+                )
+            }
+        }
+    }
+
+    fun moveToFolder(docId: String, folderName: String) {
+        viewModelScope.launch {
+            val result = repository.updateFolder(docId, folderName)
+            result.onSuccess {
+                _events.emit(DashboardEvent.ShowMessage("Moved to $folderName"))
+            }.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Failed to move document")
+                )
+            }
+        }
+    }
+
+    fun deleteDocument(item: DocumentListItem) {
+        viewModelScope.launch {
+            val result = repository.deleteDocument(
+                item.document.id,
+                item.document.resolvedType()
+            )
+            result.onSuccess {
+                _events.emit(DashboardEvent.ShowMessage("Deleted ${item.document.title}"))
+            }.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Failed to delete document")
+                )
+            }
+        }
+    }
+
+    fun shareDocument(item: DocumentListItem) {
+        viewModelScope.launch {
+            val doc = item.document
+            val result = repository.fileVault.createShareIntent(
+                docId = doc.id,
+                title = doc.title,
+                fileType = doc.resolvedType(),
+                contentJson = doc.contentJson
+            )
+            result.onSuccess { intent ->
+                _events.emit(DashboardEvent.LaunchShareIntent(intent))
+            }.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Unable to share file")
+                )
+            }
+        }
+    }
+
+    fun exportDocumentToUri(doc: FolioDocument, destinationUri: Uri) {
+        viewModelScope.launch {
+            val result = repository.fileVault.exportToUri(
+                docId = doc.id,
+                fileType = doc.resolvedType(),
+                contentJson = doc.contentJson,
+                destinationUri = destinationUri
+            )
+            result.onSuccess {
+                _events.emit(DashboardEvent.ShowMessage("Saved ${doc.title}.${doc.extension} to device"))
+            }.onFailure { err ->
+                _events.emit(
+                    DashboardEvent.ShowMessage(err.localizedMessage ?: "Export failed")
+                )
+            }
+        }
+    }
+
+    private companion object {
+        const val TAG = "DashboardVM"
+        const val STOP_TIMEOUT_MILLIS = 5000L
+    }
+}

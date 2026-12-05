@@ -1,0 +1,6 @@
+{
+  "name": "FolioDocs",
+  "description": "Read, edit, and create PDF, PPTX, DOCX, and TXT documents directly from your device with cloud sync and offline support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

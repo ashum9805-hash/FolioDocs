@@ -1,0 +1,94 @@
+{
+  "entities": {
+    "FolioDocument": {
+      "title": "FolioDocument",
+      "description": "A user-owned document supporting PDF, PPTX, DOCX, and TXT formats with offline binary caching and cloud content sync.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent user document."
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the document without exceeding 160 characters."
+        },
+        "fileType": {
+          "type": "string",
+          "enum": ["PDF", "PPTX", "DOCX", "TXT"],
+          "description": "Canonical document format type."
+        },
+        "extension": {
+          "type": "string",
+          "enum": ["pdf", "pptx", "docx", "txt"],
+          "description": "Lowercase file extension."
+        },
+        "folderName": {
+          "type": "string",
+          "description": "Workspace folder label (e.g. Work, Personal, Presentations, Notes)."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Short preview snippet of the document contents."
+        },
+        "contentJson": {
+          "type": "string",
+          "description": "Structured JSON payload storing document text, pages, blocks, or slides."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "Local file size in bytes."
+        },
+        "pageCount": {
+          "type": "integer",
+          "description": "Number of pages, slides, or sections in the document."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the document is pinned to the top of the dashboard."
+        },
+        "offlineAvailable": {
+          "type": "boolean",
+          "description": "Whether the document is cached locally on device for offline editing."
+        },
+        "sourceUriString": {
+          "type": "string",
+          "description": "Optional SAF content URI string if imported from device storage."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of document creation (clients submit FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification (clients submit FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "fileType",
+        "extension",
+        "folderName",
+        "summary",
+        "contentJson",
+        "sizeBytes",
+        "pageCount",
+        "pinned",
+        "offlineAvailable",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/documents/{docId}": {
+      "schema": {
+        "$ref": "#/entities/FolioDocument"
+      },
+      "description": "User-scoped collection of synced documents for FolioDocs."
+    }
+  }
+}

@@ -1,0 +1,332 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.DocumentPayload
+import com.example.model.FolioDocument
+import com.example.ui.components.FormatBadgePill
+import com.example.viewmodel.WorkspaceEvent
+import com.example.viewmodel.WorkspaceViewModel
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun WorkspaceScreen(
+    viewModel: WorkspaceViewModel,
+    onNavigateBack: () -> Unit,
+    onExportRequested: (FolioDocument) -> Unit
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var showDiscardDialog by remember { mutableStateOf(false) }
+    var showRenameDialog by remember { mutableStateOf(false) }
+    var titleDraft by remember(uiState.title) { mutableStateOf(uiState.title) }
+    var folderDraft by remember(uiState.folderName) { mutableStateOf(uiState.folderName) }
+
+    val handleBack = {
+        if (uiState.hasUnsavedChanges) {
+            showDiscardDialog = true
+        } else {
+            onNavigateBack()
+        }
+    }
+
+    BackHandler(onBack = handleBack)
+
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is WorkspaceEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is WorkspaceEvent.SavedAndSynced -> snackbarHostState.showSnackbar("Saved locally & queued for cloud sync")
+                is WorkspaceEvent.LaunchShareIntent -> {
+                    context.startActivity(Intent.createChooser(event.intent, "Share document"))
+                }
+            }
+        }
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                ),
+                navigationIcon = {
+                    IconButton(
+                        onClick = handleBack,
+                        modifier = Modifier.testTag("workspace_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = "Back to dashboard"
+                        )
+                    }
+                },
+                title = {
+                    Column(
+                        modifier = Modifier
+                            .clickable {
+                                titleDraft = uiState.title
+                                folderDraft = uiState.folderName
+                                showRenameDialog = true
+                            }
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = uiState.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            FormatBadgePill(uiState.document.resolvedType())
+                        }
+                        Text(
+                            text = if (uiState.hasUnsavedChanges) {
+                                "${uiState.folderName} • Unsaved changes"
+                            } else {
+                                "${uiState.folderName} • Tap title to rename"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (uiState.hasUnsavedChanges) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = { onExportRequested(uiState.document) },
+                        modifier = Modifier.testTag("workspace_export_button")
+                    ) {
+                        Icon(Icons.Outlined.FileDownload, contentDescription = "Save to device")
+                    }
+                    IconButton(
+                        onClick = { viewModel.shareDocument() },
+                        modifier = Modifier.testTag("workspace_share_button")
+                    ) {
+                        Icon(Icons.Outlined.Share, contentDescription = "Share document")
+                    }
+                    FilledTonalButton(
+                        onClick = { viewModel.saveChanges() },
+                        enabled = !uiState.isSaving && uiState.hasUnsavedChanges,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .padding(end = 8.dp)
+                            .testTag("workspace_save_button")
+                    ) {
+                        if (uiState.isSaving) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Outlined.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Save")
+                        }
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            // Read / Edit Mode Segmented Toggle
+            SingleChoiceSegmentedButtonRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                SegmentedButton(
+                    selected = !uiState.isEditMode,
+                    onClick = { viewModel.setEditMode(false) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    icon = { Icon(Icons.Outlined.Visibility, null, Modifier.size(16.dp)) },
+                    modifier = Modifier.testTag("mode_read_button")
+                ) {
+                    Text("Read")
+                }
+                SegmentedButton(
+                    selected = uiState.isEditMode,
+                    onClick = { viewModel.setEditMode(true) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    icon = { Icon(Icons.Outlined.Edit, null, Modifier.size(16.dp)) },
+                    modifier = Modifier.testTag("mode_edit_button")
+                ) {
+                    Text("Edit")
+                }
+            }
+
+            when (val payload = uiState.payload) {
+                is DocumentPayload.TxtContent -> TxtWorkspace(
+                    content = payload,
+                    isEditMode = uiState.isEditMode,
+                    onTextChanged = viewModel::updateTxtText,
+                    onReplaceAll = viewModel::replaceTxtAll,
+                    onMessage = { /* Handled via snackbar if needed */ }
+                )
+                is DocumentPayload.DocxContent -> DocxWorkspace(
+                    content = payload,
+                    isEditMode = uiState.isEditMode,
+                    onUpdateBlock = viewModel::updateDocxBlock,
+                    onChangeStyle = viewModel::updateDocxBlockStyle,
+                    onToggleBold = viewModel::toggleDocxBold,
+                    onToggleItalic = viewModel::toggleDocxItalic,
+                    onMoveBlock = viewModel::moveDocxBlock,
+                    onDeleteBlock = viewModel::deleteDocxBlock,
+                    onAddBlock = viewModel::addDocxBlock
+                )
+                is DocumentPayload.PptxContent -> PptxWorkspace(
+                    content = payload,
+                    selectedSlideIndex = uiState.selectedSlideIndex,
+                    isEditMode = uiState.isEditMode,
+                    onSelectSlide = viewModel::selectSlide,
+                    onUpdateSlide = viewModel::updateCurrentSlide,
+                    onAddSlide = viewModel::addSlide,
+                    onDuplicateSlide = viewModel::duplicateCurrentSlide,
+                    onMoveSlide = viewModel::moveCurrentSlide,
+                    onDeleteSlide = viewModel::deleteCurrentSlide
+                )
+                is DocumentPayload.PdfContent -> PdfWorkspace(
+                    content = payload,
+                    selectedPageIndex = uiState.selectedPdfPageIndex,
+                    pdfBitmap = uiState.pdfBitmap,
+                    isRenderingPdf = uiState.isRenderingPdf,
+                    isEditMode = uiState.isEditMode,
+                    onSelectPage = viewModel::selectPdfPage,
+                    onUpdatePageText = viewModel::updateCurrentPdfPageText,
+                    onAddPage = viewModel::addPdfPage,
+                    onDeletePage = viewModel::deleteCurrentPdfPage,
+                    onAddAnnotation = viewModel::addPdfAnnotation,
+                    onRemoveAnnotation = viewModel::removePdfAnnotation
+                )
+            }
+        }
+    }
+
+    if (showRenameDialog) {
+        AlertDialog(
+            onDismissRequest = { showRenameDialog = false },
+            title = { Text("Rename & Organize") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = titleDraft,
+                        onValueChange = { if (it.length <= 160) titleDraft = it },
+                        label = { Text("Document Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = folderDraft,
+                        onValueChange = { if (it.length <= 40) folderDraft = it },
+                        label = { Text("Folder") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.updateTitle(titleDraft.trim().ifBlank { "Untitled Document" })
+                        viewModel.updateFolder(folderDraft.trim().ifBlank { "Workspace" })
+                        showRenameDialog = false
+                    }
+                ) {
+                    Text("Apply")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showDiscardDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardDialog = false },
+            title = { Text("Unsaved Changes") },
+            text = { Text("Save your edits to local storage and cloud sync before closing?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDiscardDialog = false
+                        viewModel.saveChanges()
+                        onNavigateBack()
+                    }
+                ) {
+                    Text("Save & Close")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showDiscardDialog = false
+                        onNavigateBack()
+                    }
+                ) {
+                    Text("Discard")
+                }
+            }
+        )
+    }
+}

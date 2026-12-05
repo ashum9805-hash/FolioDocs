@@ -1,0 +1,88 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDocument(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.fileType is string && data.fileType in ['PDF', 'PPTX', 'DOCX', 'TXT'] &&
+             data.extension is string && data.extension in ['pdf', 'pptx', 'docx', 'txt'] &&
+             data.folderName is string && data.folderName.size() >= 1 && data.folderName.size() <= 40 &&
+             data.summary is string && data.summary.size() <= 400 &&
+             data.contentJson is string && data.contentJson.size() <= 450000 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 50000000 &&
+             data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 500 &&
+             data.pinned is bool &&
+             data.offlineAvailable is bool &&
+             (!('sourceUriString' in data) || (data.sourceUriString is string && data.sourceUriString.size() <= 1000));
+    }
+
+    match /users/{userId}/documents/{docId} {
+      allow get: if isSignedIn() && request.auth.uid == userId && isValidId(docId);
+
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(docId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'fileType', 'extension', 'folderName',
+                         'summary', 'contentJson', 'sizeBytes', 'pageCount',
+                         'pinned', 'offlineAvailable', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'fileType', 'extension', 'folderName',
+                         'summary', 'contentJson', 'sizeBytes', 'pageCount',
+                         'pinned', 'offlineAvailable', 'sourceUriString', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp &&
+                       incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       isValidDocument(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidDocument(incoming()) &&
+                       request.auth.uid == userId &&
+                       isValidId(docId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'fileType', 'extension', 'folderName', 'summary',
+                           'contentJson', 'sizeBytes', 'pageCount', 'pinned',
+                           'offlineAvailable', 'sourceUriString', 'updatedAt'
+                         ]) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'pinned', 'folderName', 'offlineAvailable', 'updatedAt'
+                         ])
+                       );
+
+      allow delete: if isSignedIn() && request.auth.uid == userId && isValidId(docId);
+    }
+  }
+}
