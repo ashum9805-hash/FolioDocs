@@ -2,10 +2,10 @@ name: Android CI & APK Build
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+    branches: [main, master]
+    tags: ['v*']
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -31,24 +31,13 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK (API 36.1)
+      - name: Setup Android SDK (API 36)
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-36 platforms;android-36.1 build-tools;36.0.0'
-
-      - name: Verify Android SDK licenses & API 36.1
-        run: |
-          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="${SDK_DIR}/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(command -v sdkmanager || true)"
-          fi
-          if [ -n "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-            if [ ! -d "${SDK_DIR}/platforms/android-36.1" ]; then
-              "$SDKMANAGER" "platform-tools" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0"
-            fi
-          fi
+          packages: |
+            platform-tools
+            platforms;android-36
+            build-tools;36.0.0
 
       - name: Prepare Gradle wrapper & debug keystore
         run: |
@@ -70,6 +59,7 @@ jobs:
 
           with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
               gradle = f.read()
+
           match = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle)
           assert match, "applicationId not found in app/build.gradle.kts"
           app_id = match.group(1)
@@ -77,27 +67,46 @@ jobs:
           if os.path.isfile("app/google-services.json"):
               with open("app/google-services.json", "r", encoding="utf-8") as f:
                   gs = json.load(f)
-              pkgs = [c["client_info"]["android_client_info"]["package_name"] for c in gs.get("client", [])]
-              assert app_id in pkgs, f"applicationId {app_id} missing in app/google-services.json: {pkgs}"
+
+              pkgs = [
+                  c["client_info"]["android_client_info"]["package_name"]
+                  for c in gs.get("client", [])
+              ]
+              assert app_id in pkgs, (
+                  f"applicationId {app_id} missing in "
+                  f"app/google-services.json: {pkgs}"
+              )
               print(f"Verified google-services.json for {app_id}")
           else:
-              print("::warning::app/google-services.json not found; relying on MissingGoogleServicesStrategy.WARN")
+              print(
+                  "::warning::app/google-services.json not found; "
+                  "relying on MissingGoogleServicesStrategy.WARN"
+              )
 
           config_xml = "app/src/main/res/values/firebase_applet_config.xml"
           if os.path.isfile(config_xml):
               tree = ET.parse(config_xml)
-              db_ids = [el.text for el in tree.findall('.//string[@name="firestore_database_id"]') if el.text]
-              assert db_ids and db_ids[0].strip(), "firestore_database_id missing in firebase_applet_config.xml"
-              print(f"Verified Firebase database config (db={db_ids[0].strip()})")
+              db_ids = [
+                  el.text
+                  for el in tree.findall('.//string[@name="firestore_database_id"]')
+                  if el.text
+              ]
+              assert db_ids and db_ids[0].strip(), (
+                  "firestore_database_id missing in firebase_applet_config.xml"
+              )
+              print(
+                  f"Verified Firebase database config "
+                  f"(db={db_ids[0].strip()})"
+              )
           else:
               print(f"::warning::{config_xml} not found")
           PY
 
       - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: ./gradlew testDebugUnitTest --stacktrace --warning-mode all
 
       - name: Run Android Lint
-        run: ./gradlew lintDebug --stacktrace
+        run: ./gradlew lintDebug --stacktrace --warning-mode all
 
       - name: Upload Lint report (on failure)
         if: failure()
@@ -111,7 +120,7 @@ jobs:
           retention-days: 14
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug --stacktrace --warning-mode all
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v6
@@ -121,8 +130,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      # Optional: Add GitHub Secrets RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD
-      # (with keyAlias "upload") to also produce signed Release APK & AAB artifacts.
+      # Optional: Add GitHub Secrets RELEASE_KEYSTORE_BASE64, STORE_PASSWORD,
+      # and KEY_PASSWORD to also produce signed Release APK & AAB artifacts.
       - name: Build Signed Release APK & AAB (if keystore secrets configured)
         if: env.RELEASE_KEYSTORE_BASE64 != ''
         env:
@@ -136,7 +145,7 @@ jobs:
           fi
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
           echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
-          ./gradlew assembleRelease bundleRelease --stacktrace
+          ./gradlew assembleRelease bundleRelease --stacktrace --warning-mode all
 
       - name: Upload Signed Release artifacts
         if: success() && env.RELEASE_KEYSTORE_BASE64 != ''
@@ -192,4 +201,7 @@ jobs:
           NODE_PATH: /tmp/firestore-test/node_modules
           GCP_PROJECT: demo-no-project
         run: |
-          /tmp/firestore-test/node_modules/.bin/firebase emulators:exec --only firestore --project demo-no-project "node --test firestore.test.js"
+          /tmp/firestore-test/node_modules/.bin/firebase emulators:exec \
+            --only firestore \
+            --project demo-no-project \
+            "node --test firestore.test.js"
