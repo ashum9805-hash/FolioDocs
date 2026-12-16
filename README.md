@@ -114,7 +114,7 @@ fi
 
 ```bash
 # Install test dependencies once (outside the repository)
-npm install --prefix /tmp/firestore-test --no-save firebase-tools @firebase/rules-unit-testing
+npm install --prefix /tmp/firestore-test --no-save firebase-tools @firebase/rules-unit-testing firebase
 
 # Option A: Run emulator + tests in a single command
 NODE_PATH=/tmp/firestore-test/node_modules \
@@ -140,7 +140,7 @@ Triggered on pushes/PRs to `main`/`master`, version tags (`v*`), and manual `wor
    - Sets up JDK 21 and Android SDK 36 (`platforms;android-36`, `platforms;android-36.1`, `build-tools;36.0.0`).
    - Validates `app/google-services.json` (`com.aistudio.foliodocs.k7m2xp`) and `firebase_applet_config.xml`.
    - Runs `./gradlew testDebugUnitTest`, `./gradlew lintDebug`, and `./gradlew assembleDebug`.
-   - Uploads `FolioDocs-debug-apk` (and `FolioDocs-lint-report` if lint fails).
+   - Uploads `FolioDocs-debug-apk` (and `FolioDocs-failure-reports` if tests or lint fail).
    - Optionally signs and uploads `FolioDocs-release-artifacts` (`.apk` + `.aab`) when release secrets are configured, and creates a GitHub Release on `v*` tags.
 2. **Firestore Security Rules Tests (`firestore-rules-test` job)**:
    - Runs `firestore.test.js` inside the Firebase Firestore Emulator (`demo-no-project`) on every push and pull request.
