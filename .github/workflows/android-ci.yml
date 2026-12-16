@@ -34,7 +34,7 @@ jobs:
       - name: Setup Android SDK (API 36.1)
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools,platforms;android-36,platforms;android-36.1,build-tools;36.0.0'
+          packages: 'platform-tools platforms;android-36 platforms;android-36.1 build-tools;36.0.0'
 
       - name: Verify Android SDK licenses & API 36.1
         run: |
