@@ -64,6 +64,52 @@ jobs:
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json
           fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          with open("app/build.gradle.kts", "r", encoding="utf-8") as f:
+              gradle = f.read()
+          match = re.search(r'applicationId\s*=\s*"([^"]+)"', gradle)
+          assert match, "applicationId not found in app/build.gradle.kts"
+          app_id = match.group(1)
+
+          has_web_client_id = False
+          if os.path.isfile("app/google-services.json"):
+              with open("app/google-services.json", "r", encoding="utf-8") as f:
+                  google_services = json.load(f)
+              for client in google_services.get("client", []):
+                  package_name = client.get("client_info", {}).get("android_client_info", {}).get("package_name")
+                  if package_name == app_id:
+                      has_web_client_id = any(
+                          oauth.get("client_type") == 3 and oauth.get("client_id")
+                          for oauth in client.get("oauth_client", [])
+                      )
+                      break
+
+          values_dir = "app/src/main/res/values"
+          os.makedirs(values_dir, exist_ok=True)
+          resource_exists = False
+          for filename in os.listdir(values_dir):
+              if filename.endswith(".xml"):
+                  root = ET.parse(os.path.join(values_dir, filename)).getroot()
+                  if root.find('.//string[@name="default_web_client_id"]') is not None:
+                      resource_exists = True
+                      break
+
+          if not has_web_client_id and not resource_exists:
+              fallback = ET.Element("resources")
+              ET.SubElement(fallback, "string", name="default_web_client_id")
+              ET.indent(fallback, space="    ")
+              ET.ElementTree(fallback).write(
+                  os.path.join(values_dir, "google_services_fallback.xml"),
+                  encoding="utf-8",
+                  xml_declaration=True,
+              )
+              print("::warning::No Google web OAuth client configured; Google Sign-In will be unavailable.")
+          PY
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
