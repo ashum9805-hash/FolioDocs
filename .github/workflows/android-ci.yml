@@ -34,7 +34,7 @@ jobs:
       - name: Setup Android SDK (API 36.1)
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools platforms;android-36 platforms;android-36.1 build-tools;36.0.0'
+          packages: 'platform-tools,platforms;android-36,platforms;android-36.1,build-tools;36.0.0'
 
       - name: Verify Android SDK licenses & API 36.1
         run: |
@@ -55,6 +55,14 @@ jobs:
           chmod +x gradlew
           if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
             tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          fi
+
+      - name: Prepare Google Services configuration
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json
           fi
 
       - name: Setup Gradle
