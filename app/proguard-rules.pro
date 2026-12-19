@@ -1,7 +1,7 @@
 # FolioDocs R8 / ProGuard Rules
 
 # Preserve generics, inner classes, annotations, and readable stack traces
--keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,SourceFile,LineNumberTable
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault,SourceFile,LineNumberTable
 
 # Keep @Keep classes and members
 -keep @androidx.annotation.Keep class * { *; }

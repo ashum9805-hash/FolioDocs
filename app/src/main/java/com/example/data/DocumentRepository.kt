@@ -12,6 +12,7 @@ import com.example.model.DocumentPayload
 import com.example.model.FolioDocument
 import com.example.model.SyncStatus
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -39,29 +40,40 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 class DocumentRepository(
-    private val db: FirebaseFirestore,
+    private val db: FirebaseFirestore?,
     val fileVault: LocalFileVault,
     private val networkMonitor: NetworkMonitor,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth? = null
 ) {
     constructor(context: Context) : this(
-        db = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        ).also { instance ->
-            try {
-                instance.firestoreSettings = firestoreSettings {
-                    setLocalCacheSettings(
-                        PersistentCacheSettings.newBuilder()
-                            .setSizeBytes(100L * 1024L * 1024L)
-                            .build()
-                    )
+        db = if (runCatching { FirebaseApp.getApps(context.applicationContext).isNotEmpty() }.getOrDefault(false)) {
+            runCatching {
+                FirebaseFirestore.getInstance(
+                    context.applicationContext.getString(R.string.firestore_database_id)
+                ).also { instance ->
+                    try {
+                        instance.firestoreSettings = firestoreSettings {
+                            setLocalCacheSettings(
+                                PersistentCacheSettings.newBuilder()
+                                    .setSizeBytes(100L * 1024L * 1024L)
+                                    .build()
+                            )
+                        }
+                    } catch (_: IllegalStateException) {
+                        // Settings already applied for this Firestore instance
+                    }
                 }
-            } catch (_: IllegalStateException) {
-                // Settings already applied for this Firestore instance
-            }
+            }.getOrNull()
+        } else {
+            null
         },
         fileVault = LocalFileVault(context.applicationContext),
-        networkMonitor = NetworkMonitor(context.applicationContext)
+        networkMonitor = NetworkMonitor(context.applicationContext),
+        auth = if (runCatching { FirebaseApp.getApps(context.applicationContext).isNotEmpty() }.getOrDefault(false)) {
+            runCatching { Firebase.auth }.getOrNull()
+        } else {
+            null
+        }
     )
 
     private data class PreparedCloudState(
@@ -80,23 +92,30 @@ class DocumentRepository(
         val remoteDocument: FolioDocument
     ) : Exception("Document was modified on another device.")
 
-    fun currentUserIdOrNull(): String? = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+    fun currentUserIdOrNull(): String? = auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
 
     private fun Timestamp.isNewerThan(other: Timestamp): Boolean {
         return seconds > other.seconds || (seconds == other.seconds && nanoseconds > other.nanoseconds)
     }
 
+    private fun requireFirestore(): FirebaseFirestore {
+        return db ?: throw IllegalStateException(
+            "Cloud sync is unavailable in this build because Firebase (google-services.json) is not configured."
+        )
+    }
+
     private fun requireUserId(): String {
-        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        return auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("User must be signed in with Google before accessing Firestore.")
     }
 
     fun observeDocuments(userId: String): Flow<List<DocumentListItem>> {
+        val firestore = db ?: return flowOf(emptyList())
         if (userId.isBlank()) return flowOf(emptyList())
         val path = "users/$userId/documents"
         return flow {
             emitAll(
-                db.collection("users")
+                firestore.collection("users")
                     .document(userId)
                     .collection("documents")
                     .orderBy("updatedAt", Query.Direction.DESCENDING)
@@ -127,7 +146,7 @@ class DocumentRepository(
                             .firstOrNull()
                         if (firestoreError == null && error is CancellationException) throw error
                         val exceptionToLog = firestoreError ?: (error as? Exception)
-                        if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        if (exceptionToLog != null && auth?.currentUser?.uid == userId) {
                             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
                         }
                         throw error
@@ -137,11 +156,12 @@ class DocumentRepository(
     }
 
     fun observeDocumentUpdates(userId: String, docId: String): Flow<RemoteDocumentUpdate?> {
+        val firestore = db ?: return flowOf(null)
         if (userId.isBlank() || docId.isBlank()) return flowOf(null)
         val path = "users/$userId/documents/$docId"
         return flow {
             emitAll(
-                db.collection("users")
+                firestore.collection("users")
                     .document(userId)
                     .collection("documents")
                     .document(docId)
@@ -163,7 +183,7 @@ class DocumentRepository(
                             .firstOrNull()
                         if (firestoreError == null && error is CancellationException) throw error
                         val exceptionToLog = firestoreError ?: (error as? Exception)
-                        if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                        if (exceptionToLog != null && auth?.currentUser?.uid == userId) {
                             handleFirestoreError(exceptionToLog, OperationType.GET, path)
                         }
                         throw error
@@ -176,8 +196,9 @@ class DocumentRepository(
         val path = "users/$userId/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             check(uid == userId) { "Signed-in user changed; refusing cross-user read." }
-            val snap = db.collection("users").document(uid)
+            val snap = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
                 .get()
                 .await()
@@ -201,14 +222,15 @@ class DocumentRepository(
         if (!needsPayload && !needsBinary) {
             return Result.success(doc)
         }
-        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        val uid = auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: return Result.success(doc)
+        val firestore = db ?: return Result.success(doc)
         if (doc.userId.isNotBlank() && doc.userId != uid) {
             return Result.failure(IllegalStateException("Signed-in user does not own this document."))
         }
         val chunksPath = "users/$uid/documents/${doc.id}/chunks"
         return try {
-            val chunksCol = db.collection("users").document(uid)
+            val chunksCol = firestore.collection("users").document(uid)
                 .collection("documents").document(doc.id)
                 .collection("chunks")
 
@@ -307,9 +329,10 @@ class DocumentRepository(
         sourceUriString: String? = null
     ): Result<FolioDocument> {
         val docId = "doc_" + UUID.randomUUID().toString().replace("-", "").take(16)
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val cleanTitle = title.trim().take(160).ifBlank { "Untitled ${fileType.label}" }
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
             val fullContentJson = DocumentContentSerializer.serialize(payload)
@@ -344,7 +367,7 @@ class DocumentRepository(
                 binaryChunkCount = cloudState.binaryChunkCount
             )
 
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
 
@@ -366,9 +389,10 @@ class DocumentRepository(
 
     suspend fun importFromDeviceUri(uri: Uri, folderName: String = "Imported"): Result<FolioDocument> {
         val docId = "doc_" + UUID.randomUUID().toString().replace("-", "").take(16)
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val imported = fileVault.importFromUri(uri, docId).getOrThrow()
             val fullContentJson = DocumentContentSerializer.serialize(imported.payload)
             val summary = DocumentContentSerializer.computeSummary(imported.payload).take(400)
@@ -399,7 +423,7 @@ class DocumentRepository(
                 binaryChunkCount = cloudState.binaryChunkCount
             )
 
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
 
@@ -421,7 +445,8 @@ class DocumentRepository(
 
     suspend fun syncExistingLocalDocuments(docs: List<FolioDocument>) {
         if (docs.isEmpty()) return
-        val uid = auth.currentUser?.uid?.takeIf { it.isNotBlank() } ?: return
+        val uid = auth?.currentUser?.uid?.takeIf { it.isNotBlank() } ?: return
+        val firestore = db ?: return
         docs.forEach { doc ->
             val docPath = "users/$uid/documents/${doc.id}"
             try {
@@ -437,7 +462,7 @@ class DocumentRepository(
                     payloadChunkCount = cloudState.payloadChunkCount,
                     binaryChunkCount = cloudState.binaryChunkCount
                 )
-                val docRef = db.collection("users").document(uid)
+                val docRef = firestore.collection("users").document(uid)
                     .collection("documents").document(doc.id)
                 val task = docRef.set(migrated.toCreateMap())
                 task.addOnFailureListener { err ->
@@ -465,9 +490,10 @@ class DocumentRepository(
         expectedBaseUpdatedAt: Timestamp? = null,
         forceOverwrite: Boolean = false
     ): Result<FolioDocument?> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(docId.isNotBlank()) { "Document ID cannot be blank" }
             val cleanTitle = title.trim().take(160).ifBlank { "Untitled Document" }
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
@@ -476,7 +502,7 @@ class DocumentRepository(
             val summary = DocumentContentSerializer.computeSummary(payload).take(400)
             val pageCount = DocumentContentSerializer.computePageCount(payload).coerceIn(1L, 500L)
 
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
 
@@ -591,11 +617,12 @@ class DocumentRepository(
     }
 
     suspend fun togglePinned(docId: String, pinned: Boolean): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(docId.isNotBlank()) { "Document ID cannot be blank" }
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
             val task = docRef.update(
@@ -620,12 +647,13 @@ class DocumentRepository(
     }
 
     suspend fun updateFolder(docId: String, folderName: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(docId.isNotBlank()) { "Document ID cannot be blank" }
             val cleanFolder = folderName.trim().take(40).ifBlank { "Workspace" }
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
             val task = docRef.update(
@@ -650,11 +678,12 @@ class DocumentRepository(
     }
 
     suspend fun softDeleteDocument(docId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(docId.isNotBlank()) { "Document ID cannot be blank" }
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
             val task = docRef.update(
@@ -680,11 +709,12 @@ class DocumentRepository(
     }
 
     suspend fun restoreDocument(docId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(docId.isNotBlank()) { "Document ID cannot be blank" }
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
             val task = docRef.update(
@@ -718,12 +748,13 @@ class DocumentRepository(
     }
 
     suspend fun deleteDocument(docId: String, fileType: DocFileType): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
+        var docPath = "users/${auth?.currentUser?.uid ?: "unauthenticated"}/documents/$docId"
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(docId.isNotBlank()) { "Document ID cannot be blank" }
             fileVault.deleteLocalFile(docId, fileType)
-            val docRef = db.collection("users").document(uid)
+            val docRef = firestore.collection("users").document(uid)
                 .collection("documents").document(docId)
             docPath = docRef.path
             val chunksCol = docRef.collection("chunks")
@@ -734,7 +765,7 @@ class DocumentRepository(
             }
             if (chunkSnap != null && !chunkSnap.isEmpty) {
                 chunkSnap.documents.chunked(20).forEach { group ->
-                    val batch = db.batch()
+                    val batch = firestore.batch()
                     group.forEach { batch.delete(it.reference) }
                     val chunkDeleteTask = batch.commit()
                     chunkDeleteTask.addOnFailureListener { err ->
@@ -796,7 +827,8 @@ class DocumentRepository(
             }
         }
 
-        val chunksCol = db.collection("users").document(uid)
+        val firestore = requireFirestore()
+        val chunksCol = firestore.collection("users").document(uid)
             .collection("documents").document(docId)
             .collection("chunks")
 
@@ -832,7 +864,7 @@ class DocumentRepository(
 
         if (operations.isNotEmpty()) {
             operations.chunked(6).forEach { batchOps ->
-                val batch = db.batch()
+                val batch = firestore.batch()
                 batchOps.forEach { (chunkId, payloadMap) ->
                     val ref = chunksCol.document(chunkId)
                     if (payloadMap == null) {

@@ -1,9 +1,11 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.engine.LocalFileVault
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -17,23 +19,45 @@ import com.google.firebase.firestore.firestoreSettings
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
-    val auth: FirebaseAuth by lazy { Firebase.auth }
+    val isFirebaseAvailable: Boolean by lazy {
+        try {
+            if (FirebaseApp.getApps(appContext).isEmpty()) {
+                FirebaseApp.initializeApp(appContext)
+            }
+            FirebaseApp.getApps(appContext).isNotEmpty()
+        } catch (e: Exception) {
+            Log.w(TAG, "Firebase is unavailable in this build: ${e.message}")
+            false
+        }
+    }
 
-    val firestore: FirebaseFirestore by lazy {
-        val databaseId = appContext.getString(R.string.firestore_database_id)
-        FirebaseFirestore.getInstance(databaseId).also { instance ->
-            try {
-                instance.firestoreSettings = firestoreSettings {
-                    setLocalCacheSettings(
-                        PersistentCacheSettings.newBuilder()
-                            .setSizeBytes(100L * 1024L * 1024L)
-                            .build()
-                    )
+    val auth: FirebaseAuth? by lazy {
+        if (!isFirebaseAvailable) return@lazy null
+        runCatching { Firebase.auth }
+            .onFailure { Log.w(TAG, "FirebaseAuth unavailable: ${it.message}") }
+            .getOrNull()
+    }
+
+    val firestore: FirebaseFirestore? by lazy {
+        if (!isFirebaseAvailable) return@lazy null
+        runCatching {
+            val databaseId = appContext.getString(R.string.firestore_database_id)
+            FirebaseFirestore.getInstance(databaseId).also { instance ->
+                try {
+                    instance.firestoreSettings = firestoreSettings {
+                        setLocalCacheSettings(
+                            PersistentCacheSettings.newBuilder()
+                                .setSizeBytes(100L * 1024L * 1024L)
+                                .build()
+                        )
+                    }
+                } catch (_: IllegalStateException) {
+                    // Settings already applied for this Firestore instance
                 }
-            } catch (_: IllegalStateException) {
-                // Settings already applied for this Firestore instance
             }
         }
+            .onFailure { Log.w(TAG, "FirebaseFirestore unavailable: ${it.message}") }
+            .getOrNull()
     }
 
     val fileVault: LocalFileVault by lazy { LocalFileVault(appContext) }
@@ -51,5 +75,9 @@ class AppContainer(context: Context) {
             networkMonitor = networkMonitor,
             auth = auth
         )
+    }
+
+    private companion object {
+        const val TAG = "AppContainer"
     }
 }

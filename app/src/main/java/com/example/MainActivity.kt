@@ -84,23 +84,28 @@ private fun AppRoot(
     }
 
     FolioDocsTheme(darkTheme = darkTheme) {
-        var currentUser by remember { mutableStateOf(appContainer.auth.currentUser) }
+        val firebaseAuth = appContainer.auth
+        var currentUser by remember(firebaseAuth) { mutableStateOf(firebaseAuth?.currentUser) }
         var signInPromptReason by remember { mutableStateOf<String?>(null) }
 
-        DisposableEffect(appContainer.auth) {
+        DisposableEffect(firebaseAuth) {
+            if (firebaseAuth == null) {
+                return@DisposableEffect onDispose {}
+            }
             val listener = FirebaseAuth.AuthStateListener { auth ->
                 currentUser = auth.currentUser
             }
-            appContainer.auth.addAuthStateListener(listener)
-            onDispose { appContainer.auth.removeAuthStateListener(listener) }
+            firebaseAuth.addAuthStateListener(listener)
+            onDispose { firebaseAuth.removeAuthStateListener(listener) }
         }
 
         // Quietly restore an existing Google session if already authorized, without blocking startup
-        LaunchedEffect(Unit) {
+        LaunchedEffect(firebaseAuth) {
+            if (firebaseAuth == null) return@LaunchedEffect
             attemptAutoSignIn(
                 context = context,
                 credentialManager = credentialManager,
-                onAuthSuccess = { currentUser = appContainer.auth.currentUser },
+                onAuthSuccess = { currentUser = firebaseAuth.currentUser },
                 onUnauthenticated = {},
                 scope = scope
             )
@@ -121,7 +126,7 @@ private fun AppRoot(
                 onDismiss = { signInPromptReason = null },
                 onAuthSuccess = {
                     signInPromptReason = null
-                    currentUser = appContainer.auth.currentUser
+                    currentUser = appContainer.auth?.currentUser
                 }
             )
         }

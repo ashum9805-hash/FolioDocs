@@ -119,7 +119,7 @@ jobs:
                   encoding="utf-8",
                   xml_declaration=True,
               )
-              print("::warning::No Google web OAuth client configured; Google Sign-In will be unavailable.")
+              print("::warning::No app/google-services.json or GOOGLE_SERVICES_JSON_BASE64 secret configured; APK will launch in Local/Guest Mode without Google Sign-In or cloud sync.")
           PY
 
       - name: Setup Gradle
