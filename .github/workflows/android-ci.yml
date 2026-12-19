@@ -250,11 +250,11 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Set up JDK 21 (for Firestore Emulator)
+      - name: Set up JDK 25 (for Firestore Emulator)
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '25'
 
       - name: Install Firebase CLI and rules test dependencies
         run: |
